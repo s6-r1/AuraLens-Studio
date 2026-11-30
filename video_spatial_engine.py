@@ -2,510 +2,430 @@
 """
 video_spatial_engine.py
 =======================
-Direct binary QuickTime MOV patcher that injects Apple Spatial Audio (APAC)
-metadata and TN3177 track relationships into video files, enabling the native
-Audio Mix editing controls (Standard, In-Frame, Studio, Cinematic) in Apple Photos
-on iOS 18+ and iOS 27.
+Synthesizes Apple Spatial Audio (APAC) + Audio Mix timed metadata tracks into
+QuickTime MOV/MP4 videos via the native AVAssetWriter pipeline (`spatial_muxer`)
+followed by container atom patching (`ngst` signaling atom and QuickTime
+`com.apple.photos.audiomix` metadata).
 
 Architecture & Specifications:
-  1. Two audio tracks in alternate_group = 1:
-       - Stereo fallback track: tkhd flags = 0x000003 (enabled), alternate_group = 1
-       - Spatial APAC track:    tkhd flags = 0x000002 (alternate), alternate_group = 1
-  2. Track reference:
-       - tref/fall on the APAC track pointing to the stereo fallback track ID
-  3. APAC stsd sample description extensions:
-       - dapa: APAC decoder configuration (from macOS afconvert)
-       - chan: AudioChannelLayout (kAudioChannelLayoutTag_Ambisonic_B_Format = 0x006C0004)
-       - ngst: Ingest signaling atom ('pipa', v0x00010000, flag 0x00000001) validated by
-               CoreMedia FigAudioFormatDescriptionGetCinematicAudioEffectEligibility
-  4. Track ordering in moov:
-       - Track 1: vide (video)
-       - Track 2: soun (stereo fallback AAC)
-       - Track 3: soun (spatial APAC)
-  5. Metadata in moov/meta (mdta namespace):
-       - com.apple.quicktime.model (e.g. iPhone 17 Pro Max)
-       - com.apple.quicktime.make ("Apple")
-       - com.apple.quicktime.software ("27.2")
-       - com.apple.photos.audiomix ("enabled=1;default_mode=In-Frame;modes=Standard,In-Frame,Studio,Cinematic")
-  6. Precise stco/co64 offset management preserving existing sample alignment
+  1. Two audio tracks in alternate_group = 1 (created natively by AVAssetWriter):
+       - Track 2 (Stereo AAC fallback): 48 kHz stereo AAC, enabled, default in group
+       - Track 3 (Spatial APAC):        48 kHz 4-channel HOA_ACN_SN3D APAC with
+                                        AVEncoderContentSource = AppleCapture_Spatial (2),
+                                        alternate, tref/fall -> Track 2
+  2. Track 4 (Cinematic Audio Timed Metadata):
+       - Handler: 'meta' / 'mebx', identifier: mdta/com.apple.quicktime.cinematic-audio
+       - tref/cdsc -> Track 3 (APAC track ID)
+       - Sample payload: 394-byte 'cina' / 'cnhd' / 'cnpm' blob with all 44
+         AUAudioMix tuning & EQ parameters accepted by AudioDSP ParseBlob()
+  3. APAC Sample Entry Extensions:
+       - dapa: APAC decoder configuration (generated natively by AVAssetWriter)
+       - ngst: Apple Ingest Signaling atom ('pipa', v0x00010000, flag 0x00000001)
+               required by CNAssetSpatialAudioInfo.checkIfContainsSpatialAudio
+  4. Container Metadata (moov/meta, mdta namespace):
+       - com.apple.quicktime.make ("Apple"), model, software ("27.2")
+       - com.apple.photos.audiomix ("enabled=1;default_mode=...;modes=Standard,In-Frame,Studio,Cinematic")
+       - Preserves non-Live-Photo creationDate & location metadata while stripping
+         Live Photo micro-video tracks.
 """
 
 import os
 import sys
-import shutil
-import array
 import struct
 import tempfile
 import subprocess
 from pathlib import Path
-from typing import List, Tuple, Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
-# Import binary helpers from style_porter
 _DIR = Path(__file__).parent.resolve()
 sys.path.insert(0, str(_DIR))
 
-from style_porter import (
-    _mov_boxes, _mov_child, _mov_tracks, _mov_handler, _mov_stbl,
-    _mov_samples, _mov_track_id, _mov_box, _mov_full, _mov_tkhd,
-    _mov_stts, _mov_stts_box, _mov_path, _mov_raw,
-)
 
 # ---------------------------------------------------------------------------
-# Ambisonics Audio Synthesis & APAC Encoding
+# Cinematic Audio Metadata ('cina') & Signaling ('ngst') Builders
 # ---------------------------------------------------------------------------
 
-def _build_ambisonics_wav(stereo_pcm: bytes, sample_rate: int = 48000) -> bytes:
+def _build_cinematic_audio_cina_blob() -> bytes:
     """
-    Convert raw interleaved 16-bit stereo PCM bytes to a 4-channel ambiX WAV.
-    Channels: W (omni), Y (side), Z (elevation=0), X (front-back).
-    Optimized with array.array for sub-second execution on multi-megabyte streams.
+    Build the 394-byte QuickTime 'cina' metadata payload expected by macOS/iOS
+    AudioDSP AUAudioMix ParseBlob() for Spatial Audio Mix rendering.
     """
-    arr = array.array('h', stereo_pcm)
-    num_frames = len(arr) // 2
-    out = array.array('h', [0] * (num_frames * 4))
-
-    # W = (L + R) * 0.7071 / 2 = (L + R) * 0.35355
-    # Y = (L - R) * 0.7071 / 2 = (L - R) * 0.35355
-    # Z = 0
-    # X = (L + R) * 0.5000 / 2 = (L + R) * 0.25000
-    for i in range(num_frames):
-        l = arr[i * 2]
-        r = arr[i * 2 + 1]
-        out[i * 4]     = int((l + r) * 0.35355)
-        out[i * 4 + 1] = int((l - r) * 0.35355)
-        out[i * 4 + 2] = 0
-        out[i * 4 + 3] = int((l + r) * 0.25)
-
-    pcm4 = out.tobytes()
-    num_channels = 4
-    bits = 16
-    byte_rate = sample_rate * num_channels * bits // 8
-    block_align = num_channels * bits // 8
-    wav = (
-        b'RIFF' + struct.pack('<I', 36 + len(pcm4)) +
-        b'WAVEfmt ' + struct.pack('<IHHIIHH',
-            16, 1, num_channels, sample_rate,
-            byte_rate, block_align, bits) +
-        b'data' + struct.pack('<I', len(pcm4)) +
-        pcm4
-    )
-    return wav
-
-
-def _silence_wav(duration_secs: float, sample_rate: int = 48000) -> bytes:
-    """Return a 4-channel silent WAV of the requested duration."""
-    num_frames = max(1, int(duration_secs * sample_rate))
-    pcm4 = bytes(num_frames * 4 * 2)
-    byte_rate = sample_rate * 4 * 2
-    wav = (
-        b'RIFF' + struct.pack('<I', 36 + len(pcm4)) +
-        b'WAVEfmt ' + struct.pack('<IHHIIHH',
-            16, 1, 4, sample_rate, byte_rate, 8, 16) +
-        b'data' + struct.pack('<I', len(pcm4)) +
-        pcm4
-    )
-    return wav
-
-
-def _encode_apac(wav_bytes: bytes) -> bytes:
-    """Encode a 4-channel WAV to APAC MP4 using native afconvert or compatible encoder."""
-    with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as wf:
-        wf.write(wav_bytes)
-        wav_path = wf.name
-    mp4_path = wav_path + '_apac.mp4'
-    afconvert_bin = shutil.which('afconvert') or ('/usr/bin/afconvert' if os.path.exists('/usr/bin/afconvert') else None)
-    if not afconvert_bin:
-        raise RuntimeError("APAC spatial audio encoding requires 'afconvert' (available on macOS CoreAudio).")
-    try:
-        res = subprocess.run(
-            [afconvert_bin, '-f', 'mp4f', '-d', 'apac', '-c', '4',
-             wav_path, mp4_path],
-            capture_output=True, timeout=120
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"afconvert failed: {res.stderr.decode()}")
-        return Path(mp4_path).read_bytes()
-    finally:
-        for p in (wav_path, mp4_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-
-
-def _decode_audio_to_pcm(video_bytes: bytes) -> Tuple[bytes, int]:
-    """Decode audio track to raw stereo 16-bit 48kHz PCM using afconvert or ffmpeg."""
-    with tempfile.NamedTemporaryFile(suffix='.mov', delete=False) as vf:
-        vf.write(video_bytes)
-        in_path = vf.name
-    out_path = in_path + '_stereo.wav'
-    afconvert_bin = shutil.which('afconvert') or ('/usr/bin/afconvert' if os.path.exists('/usr/bin/afconvert') else None)
-    ffmpeg_bin = shutil.which('ffmpeg')
-    try:
-        if afconvert_bin:
-            res = subprocess.run(
-                [afconvert_bin, '-f', 'WAVE', '-d', 'LEI16@48000',
-                 '-c', '2', in_path, out_path],
-                capture_output=True, timeout=120
-            )
-        elif ffmpeg_bin:
-            res = subprocess.run(
-                [ffmpeg_bin, '-y', '-i', in_path, '-vn', '-acodec', 'pcm_s16le',
-                 '-ar', '48000', '-ac', '2', out_path],
-                capture_output=True, timeout=120
-            )
-        else:
-            return b'', 48000
-
-        if res.returncode != 0:
-            return b'', 48000
-        wav = Path(out_path).read_bytes()
-        idx = wav.find(b'data')
-        if idx == -1:
-            return b'', 48000
-        data_len = struct.unpack('<I', wav[idx+4:idx+8])[0]
-        pcm = wav[idx + 8:idx + 8 + data_len]
-        return pcm, 48000
-    except Exception:
-        return b'', 48000
-    finally:
-        for p in (in_path, out_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-
-
-# ---------------------------------------------------------------------------
-# APAC Track Box Construction with chan and ngst Extension Atoms
-# ---------------------------------------------------------------------------
-
-def _extract_apac_track(apac_mp4: bytes) -> Dict:
-    """Extract stsd sample entry, samples, and timing from afconvert output."""
-    moov, tracks = _mov_tracks(apac_mp4)
-    if not tracks:
-        raise RuntimeError("APAC MP4 has no tracks")
-    t = tracks[0]
-    stbl = _mov_stbl(apac_mp4, t)
-    stsd = stbl[b'stsd']
-    stsd_data_start = stsd[0] + stsd[2] + 8
-    entry_size = struct.unpack('>I', apac_mp4[stsd_data_start:stsd_data_start+4])[0]
-    stsd_entry = apac_mp4[stsd_data_start:stsd_data_start + entry_size]
-
-    mdhd = _mov_path(apac_mp4, t[0] + t[2], t[0] + t[1], [b'mdia', b'mdhd'])
-    mdhd_body = apac_mp4[mdhd[0] + mdhd[2]:]
-    ver = mdhd_body[0]
-    if ver == 1:
-        timescale = struct.unpack('>I', mdhd_body[20:24])[0]
-        duration_mdhd = struct.unpack('>Q', mdhd_body[24:32])[0]
-    else:
-        timescale = struct.unpack('>I', mdhd_body[12:16])[0]
-        duration_mdhd = struct.unpack('>I', mdhd_body[16:20])[0]
-
-    deltas = _mov_stts(apac_mp4, stbl)
-    samples = _mov_samples(apac_mp4, t)
-
-    return {
-        'stsd_entry': stsd_entry,
-        'samples': samples,
-        'deltas': deltas,
-        'timescale': timescale,
-        'duration_mdhd': duration_mdhd,
-    }
-
-
-def _build_chan_box() -> bytes:
-    """
-    Build QuickTime 'chan' (Channel Layout) box for 4-channel Ambisonic B-Format.
-    Layout tag: kAudioChannelLayoutTag_Ambisonic_B_Format = 0x006C0004.
-    """
-    # size(4) + 'chan'(4) + fullbox(4: ver=0, flags=0) + layoutTag(4) + bitmap(4) + numDesc(4) = 24 bytes
-    return struct.pack('>I4sIIII', 24, b'chan', 0, 0x006C0004, 0, 0)
+    params: List[Tuple[bytes, float]] = [
+        (b'RmxA', 0.5),
+        (b'DLvl', 0.0),
+        (b'ALvl', 0.0),
+        (b'DLds', -21.0),
+        (b'ALds', -21.0),
+        (b'RLds', -21.0),
+        (b'kpip', 0.0),
+        (b'avEQ', 0.0),
+        (b'ahpf', 20.0),
+        (b'ab1f', 100.0), (b'ab1G', 0.0), (b'ab1Q', 0.707),
+        (b'ab2f', 500.0), (b'ab2G', 0.0), (b'ab2Q', 0.707),
+        (b'ab3f', 2000.0), (b'ab3G', 0.0), (b'ab3Q', 0.707),
+        (b'ab4f', 8000.0), (b'ab4G', 0.0), (b'ab4Q', 0.707),
+        (b'dhpf', 20.0),
+        (b'db1f', 200.0), (b'db1G', 0.0), (b'db1Q', 0.707),
+        (b'db2f', 1000.0), (b'db2G', 0.0), (b'db2Q', 0.707),
+        (b'db3f', 4000.0), (b'db3G', 0.0), (b'db3Q', 0.707),
+        (b'bhpf', 20.0),
+        (b'bb1f', 100.0), (b'bb1G', 0.0), (b'bb1Q', 0.707),
+        (b'bb2f', 500.0), (b'bb2G', 0.0), (b'bb2Q', 0.707),
+        (b'bb3f', 2000.0), (b'bb3G', 0.0), (b'bb3Q', 0.707),
+        (b'bb4f', 8000.0), (b'bb4G', 0.0), (b'bb4Q', 0.707),
+    ]
+    cnhd = struct.pack('>I4sIII', 20, b'cnhd', 0, 0, 0)
+    body = b''.join(struct.pack('>4sf', k, v) for k, v in params)
+    cnpm = struct.pack('>I4sIH', 14 + len(body), b'cnpm', 0, len(params)) + body
+    return struct.pack('>I4s', 8 + len(cnhd) + len(cnpm), b'cina') + cnhd + cnpm
 
 
 def _build_ngst_box() -> bytes:
     """
-    Build Apple 'ngst' (Cinematic Audio Ingest Signaling) atom.
-    Validated by CoreMedia's FigAudioFormatDescriptionGetCinematicAudioEffectEligibility:
+    Build Apple 'ngst' (Cinematic Audio Ingest Signaling) atom (20 bytes):
       - FourCC: 'pipa' (0x70697061)
-      - Version: 0x00010000 (v1.0)
-      - Flags: 0x00000001 (eligible / enabled)
+      - Version: 0x00010000
+      - Flags: 0x00000001
     """
-    # size(4) + 'ngst'(4) + 'pipa'(4) + 0x00010000(4) + 0x00000001(4) = 20 bytes
     return struct.pack('>I4s4sII', 20, b'ngst', b'pipa', 0x00010000, 0x00000001)
 
 
-def _build_stsd_apac(stsd_entry: bytes) -> bytes:
-    """
-    Build a complete 'stsd' box containing the APAC sample entry with:
-      - dapa: decoder configuration
-      - chan: channel layout atom (Ambisonic B-format)
-      - ngst: cinematic audio signaling atom
-    """
-    entry = bytearray(stsd_entry)
-    struct.pack_into('>H', entry, 14, 1)  # data-reference-index = 1
+# ---------------------------------------------------------------------------
+# QuickTime Box Parsing & Tree Patching Helpers (32-bit & 64-bit safe)
+# ---------------------------------------------------------------------------
 
-    chan_box = _build_chan_box()
-    ngst_box = _build_ngst_box()
-
-    full_entry = bytes(entry) + chan_box + ngst_box
-    # Update sample entry size header at entry[0:4]
-    full_entry = struct.pack('>I', len(full_entry)) + full_entry[4:]
-
-    return _mov_box(b'stsd', _mov_full(0), struct.pack('>I', 1), full_entry)
-
-
-def _build_mdhd(timescale: int, duration: int, language: int = 0x55C4) -> bytes:
-    body = struct.pack('>IIIII', 0, 0, timescale, duration, (language << 16))
-    return _mov_box(b'mdhd', _mov_full(0), body)
-
-
-def _build_hdlr(handler_type: bytes, name: str = '') -> bytes:
-    name_bytes = name.encode('utf-8') + b'\x00'
-    body = b'\x00\x00\x00\x00' + handler_type + b'\x00' * 12 + name_bytes
-    return _mov_box(b'hdlr', _mov_full(0), body)
+def _iter_boxes(buf: bytes, start: int, end: int):
+    """Yield (pos, size, hdr_size, box_type) for boxes within [start, end)."""
+    pos = start
+    while pos + 8 <= end:
+        sz32, box_type = struct.unpack('>I4s', buf[pos:pos + 8])
+        hdr_size = 8
+        if sz32 == 1:
+            if pos + 16 > end:
+                break
+            box_size = struct.unpack('>Q', buf[pos + 8:pos + 16])[0]
+            hdr_size = 16
+        elif sz32 == 0:
+            box_size = end - pos
+        else:
+            box_size = sz32
+        if box_size < hdr_size or pos + box_size > end:
+            break
+        yield pos, box_size, hdr_size, box_type
+        pos += box_size
 
 
-def _build_smhd() -> bytes:
-    return _mov_box(b'smhd', _mov_full(0), b'\x00' * 4)
-
-
-def _build_dref() -> bytes:
-    url_box = _mov_box(b'url ', _mov_full(0, flags=1))
-    return _mov_box(b'dref', _mov_full(0), struct.pack('>I', 1), url_box)
-
-
-def _build_dinf() -> bytes:
-    return _mov_box(b'dinf', _build_dref())
-
-
-def _build_tkhd(track_id: int, duration_movie_units: int,
-                flags: int = 0x000002, alternate_group: int = 1,
-                volume: int = 0x0100) -> bytes:
-    matrix = struct.pack('>9I',
-        0x00010000, 0, 0,
-        0, 0x00010000, 0,
-        0, 0, 0x40000000)
-    width_height = struct.pack('>II', 0, 0)
-    full_body = struct.pack('>IIIII', 0, 0, track_id, 0, duration_movie_units)
-    full_body += b'\x00' * 8
-    full_body += struct.pack('>HH', 0, alternate_group)
-    full_body += struct.pack('>HH', volume, 0)
-    full_body += matrix
-    full_body += width_height
-    return _mov_box(b'tkhd', bytes([0]) + flags.to_bytes(3, 'big'), full_body)
-
-
-def _build_tref_fall(fallback_track_id: int) -> bytes:
-    """Build 'tref' atom containing 'fall' (audioFallback) reference."""
-    fall_box = _mov_box(b'fall', struct.pack('>I', fallback_track_id))
-    return _mov_box(b'tref', fall_box)
-
-
-def _build_apac_trak(
-    track_id: int,
-    stereo_track_id: int,
-    stsd_entry: bytes,
-    samples: List[bytes],
-    deltas: List[int],
-    media_timescale: int,
-    movie_duration: int,
-    movie_timescale: int,
-    sample_data_placeholder: int,
-) -> Tuple[bytes, bytes]:
-    media_duration = sum(deltas)
-    if media_duration == 0 or media_timescale == 0:
-        movie_dur = movie_duration
+def _update_box_size(ba: bytearray, box_pos: int, hdr_size: int, new_size: int) -> None:
+    """Update a box's 32-bit or 64-bit size field in place."""
+    if hdr_size == 16:
+        struct.pack_into('>Q', ba, box_pos + 8, new_size)
     else:
-        movie_dur = int(media_duration * movie_timescale / media_timescale)
-
-    tkhd = _build_tkhd(track_id, movie_dur,
-                       flags=0x000002, alternate_group=1, volume=0x0100)
-    tref = _build_tref_fall(stereo_track_id)
-
-    stsd = _build_stsd_apac(stsd_entry)
-    stts = _mov_stts_box(deltas)
-    stsc = _mov_box(b'stsc', _mov_full(0),
-                    struct.pack('>I', 1),
-                    struct.pack('>III', 1, len(samples), 1))
-    sample_sizes = [len(s) for s in samples]
-    stsz = _mov_box(b'stsz', _mov_full(0),
-                    struct.pack('>II', 0, len(samples)),
-                    *[struct.pack('>I', sz) for sz in sample_sizes])
-    stco = _mov_box(b'stco', _mov_full(0),
-                    struct.pack('>I', 1),
-                    struct.pack('>I', sample_data_placeholder))
-
-    stbl = _mov_box(b'stbl', stsd, stts, stsc, stsz, stco)
-    smhd = _build_smhd()
-    dinf = _build_dinf()
-    minf = _mov_box(b'minf', smhd, dinf, stbl)
-    mdhd = _build_mdhd(media_timescale, media_duration)
-    hdlr = _build_hdlr(b'soun', 'SpatialAudio')
-    mdia = _mov_box(b'mdia', mdhd, hdlr, minf)
-
-    trak = _mov_box(b'trak', tkhd, tref, mdia)
-    sample_blob = b''.join(samples)
-    return trak, sample_blob
+        struct.pack_into('>I', ba, box_pos, new_size)
 
 
-def _build_cinematic_audio_metadata_trak(
-    track_id: int,
-    movie_duration: int,
-    movie_timescale: int,
-    sample_data_placeholder: int,
-    target_track_id: int = 1,
-) -> Tuple[bytes, bytes]:
+def _splice_with_ancestors(
+    buf: bytes,
+    ancestors: List[Tuple[int, int, int]],
+    replace_start: int,
+    replace_end: int,
+    replacement: bytes,
+) -> bytes:
     """
-    Build Apple Timed Metadata track (mdta/com.apple.quicktime.cinematic-audio)
-    required by NeutrinoCore's +[NUVideoUtilities assetIsCinematicAudio:] and
-    PhotosUIEdit's -[PEAdjustmentPreset _isSpatialAudioEditSource:].
+    Replace buf[replace_start:replace_end] with `replacement` and adjust the size
+    of every ancestor box in `ancestors` (each a (pos, size, hdr_size) tuple).
     """
-    matrix = struct.pack('>9I',
-        0x00010000, 0, 0,
-        0, 0x00010000, 0,
-        0, 0, 0x40000000)
-    tkhd_body = struct.pack('>IIIII', 0, 0, track_id, 0, movie_duration)
-    tkhd_body += b'\x00' * 8
-    tkhd_body += struct.pack('>HH', 0, 0)
-    tkhd_body += struct.pack('>HH', 0, 0)
-    tkhd_body += matrix
-    tkhd_body += struct.pack('>II', 0, 0)
-    tkhd = struct.pack('>I4s4s', 12 + len(tkhd_body), b'tkhd', b'\x00\x00\x00\x0f') + tkhd_body
-
-    cdsc_box = struct.pack('>I4sI', 12, b'cdsc', target_track_id)
-    tref = struct.pack('>I4s', 8 + len(cdsc_box), b'tref') + cdsc_box
-
-    mdhd_body = struct.pack('>IIIII', 0, 0, movie_timescale, movie_duration, (0x55C4 << 16))
-    mdhd = struct.pack('>I4s4s', 12 + len(mdhd_body), b'mdhd', b'\x00\x00\x00\x00') + mdhd_body
-
-    hdlr_mdia_body = (
-        b'\x00\x00\x00\x00' +
-        b'mhlr' +
-        b'meta' +
-        b'appl' +
-        b'\x00\x00\x00\x01\x00\x00\x00\x00' +
-        b'\x13Core Media Metadata'
-    )
-    hdlr_mdia = struct.pack('>I4s', 8 + len(hdlr_mdia_body), b'hdlr') + hdlr_mdia_body
-
-    gmin_body = b'\x00\x00\x00\x00\x00\x40\x80\x00\x80\x00\x80\x00\x00\x00\x00\x00'
-    gmin = struct.pack('>I4s', 8 + len(gmin_body), b'gmin') + gmin_body
-    gmhd = struct.pack('>I4s', 8 + len(gmin), b'gmhd') + gmin
-
-    hdlr_minf_body = (
-        b'\x00\x00\x00\x00' +
-        b'dhlr' +
-        b'alis' +
-        b'appl' +
-        b'\x00\x00\x00\x00\x00\x00\x00\x00' +
-        b'\x17Core Media Data Handler'
-    )
-    hdlr_minf = struct.pack('>I4s', 8 + len(hdlr_minf_body), b'hdlr') + hdlr_minf_body
-
-    alis_box = struct.pack('>I4s4s', 12, b'alis', b'\x00\x00\x00\x01')
-    dref = struct.pack('>I4s4sI', 16 + len(alis_box), b'dref', b'\x00\x00\x00\x00', 1) + alis_box
-    dinf = struct.pack('>I4s', 8 + len(dref), b'dinf') + dref
-
-    key_val = b'com.apple.quicktime.cinematic-audio'
-    keyd = struct.pack('>I4s4s', 12 + len(key_val), b'keyd', b'mdta') + key_val
-    dtyp = struct.pack('>I4s8s', 16, b'dtyp', b'\x00' * 8)
-    keys_payload = struct.pack('>II', len(keyd) + len(dtyp) + 8, 1) + keyd + dtyp
-    keys_box = struct.pack('>I4s', 8 + len(keys_payload), b'keys') + keys_payload
-
-    mebx_body = b'\x00' * 6 + struct.pack('>H', 1) + keys_box
-    mebx = struct.pack('>I4s', 8 + len(mebx_body), b'mebx') + mebx_body
-
-    stsd = struct.pack('>I4s4sI', 16 + len(mebx), b'stsd', b'\x00\x00\x00\x00', 1) + mebx
-
-    stts_body = struct.pack('>II', 1, movie_duration)
-    stts = struct.pack('>I4s4sI', 16 + len(stts_body), b'stts', b'\x00\x00\x00\x00', 1) + stts_body
-
-    stsc_body = struct.pack('>III', 1, 1, 1)
-    stsc = struct.pack('>I4s4sI', 16 + len(stsc_body), b'stsc', b'\x00\x00\x00\x00', 1) + stsc_body
-
-    stsz_body = struct.pack('>II', 24, 1)
-    stsz = struct.pack('>I4s4s', 12 + len(stsz_body), b'stsz', b'\x00\x00\x00\x00') + stsz_body
-
-    stco_body = struct.pack('>I', sample_data_placeholder)
-    stco = struct.pack('>I4s4sI', 16 + len(stco_body), b'stco', b'\x00\x00\x00\x00', 1) + stco_body
-
-    stbl = struct.pack('>I4s', 8 + len(stsd) + len(stts) + len(stsc) + len(stsz) + len(stco), b'stbl') + stsd + stts + stsc + stsz + stco
-    minf = struct.pack('>I4s', 8 + len(gmhd) + len(hdlr_minf) + len(dinf) + len(stbl), b'minf') + gmhd + hdlr_minf + dinf + stbl
-    mdia = struct.pack('>I4s', 8 + len(mdhd) + len(hdlr_mdia) + len(minf), b'mdia') + mdhd + hdlr_mdia + minf
-    trak = struct.pack('>I4s', 8 + len(tkhd) + len(tref) + len(mdia), b'trak') + tkhd + tref + mdia
-
-    sample_payload = struct.pack('>II', 24, 1) + b'\x01\x00\x00\x00' + b'\x00' * 12
-    return trak, sample_payload
+    delta = len(replacement) - (replace_end - replace_start)
+    if delta == 0 and buf[replace_start:replace_end] == replacement:
+        return buf
+    ba = bytearray(buf)
+    if delta != 0:
+        for anc_pos, anc_size, anc_hdr in ancestors:
+            _update_box_size(ba, anc_pos, anc_hdr, anc_size + delta)
+    ba[replace_start:replace_end] = replacement
+    return bytes(ba)
 
 
-# ---------------------------------------------------------------------------
-# Metadata Container Construction
-# ---------------------------------------------------------------------------
+def _inject_ngst_into_mov(mov_bytes: bytes) -> bytes:
+    """
+    Inject the 20-byte 'ngst' atom into the APAC AudioSampleEntry inside moov/trak/.../stsd
+    unless 'ngst' is already present.
+    """
+    moov_info = next((b for b in _iter_boxes(mov_bytes, 0, len(mov_bytes)) if b[3] == b'moov'), None)
+    if moov_info is None:
+        raise RuntimeError("Missing 'moov' atom in spatial_muxer output")
+    moov_pos, moov_sz, moov_hdr, _ = moov_info
 
-def _build_qt_meta(model: str, audio_mix_mode: str) -> bytes:
-    """Build QuickTime moov/meta box in the mdta namespace."""
-    keys_data = {
-        b'com.apple.quicktime.model':    model,
-        b'com.apple.quicktime.make':     'Apple',
-        b'com.apple.quicktime.software': '27.2',
-        b'com.apple.photos.audiomix':    (
-            f'enabled=1;default_mode={audio_mix_mode};'
-            'modes=Standard,In-Frame,Studio,Cinematic'
-        ),
-    }
+    for trak_pos, trak_sz, trak_hdr, trak_t in _iter_boxes(mov_bytes, moov_pos + moov_hdr, moov_pos + moov_sz):
+        if trak_t != b'trak':
+            continue
+        mdia = next((b for b in _iter_boxes(mov_bytes, trak_pos + trak_hdr, trak_pos + trak_sz) if b[3] == b'mdia'), None)
+        if mdia is None:
+            continue
+        mdia_pos, mdia_sz, mdia_hdr, _ = mdia
+        minf = next((b for b in _iter_boxes(mov_bytes, mdia_pos + mdia_hdr, mdia_pos + mdia_sz) if b[3] == b'minf'), None)
+        if minf is None:
+            continue
+        minf_pos, minf_sz, minf_hdr, _ = minf
+        stbl = next((b for b in _iter_boxes(mov_bytes, minf_pos + minf_hdr, minf_pos + minf_sz) if b[3] == b'stbl'), None)
+        if stbl is None:
+            continue
+        stbl_pos, stbl_sz, stbl_hdr, _ = stbl
+        stsd = next((b for b in _iter_boxes(mov_bytes, stbl_pos + stbl_hdr, stbl_pos + stbl_sz) if b[3] == b'stsd'), None)
+        if stsd is None:
+            continue
+        stsd_pos, stsd_sz, stsd_hdr, _ = stsd
 
-    key_entries = []
-    ilst_entries = []
-    for idx, (key_name, value) in enumerate(keys_data.items(), start=1):
+        # stsd is a FullBox: version/flags (4) + entry_count (4)
+        entries_start = stsd_pos + stsd_hdr + 8
+        for entry_pos, entry_sz, entry_hdr, entry_t in _iter_boxes(mov_bytes, entries_start, stsd_pos + stsd_sz):
+            if entry_t != b'apac':
+                continue
+
+            # Determine AudioSampleEntry fixed header size from version field at +16
+            ae_ver = struct.unpack('>H', mov_bytes[entry_pos + 16:entry_pos + 18])[0]
+            fixed_hdr = 72 if ae_ver == 2 else (52 if ae_ver == 1 else 36)
+
+            already_has_ngst = any(
+                sub_t == b'ngst'
+                for _, _, _, sub_t in _iter_boxes(mov_bytes, entry_pos + fixed_hdr, entry_pos + entry_sz)
+            )
+            if already_has_ngst:
+                return mov_bytes
+
+            ngst = _build_ngst_box()
+            ancestors = [
+                (moov_pos, moov_sz, moov_hdr),
+                (trak_pos, trak_sz, trak_hdr),
+                (mdia_pos, mdia_sz, mdia_hdr),
+                (minf_pos, minf_sz, minf_hdr),
+                (stbl_pos, stbl_sz, stbl_hdr),
+                (stsd_pos, stsd_sz, stsd_hdr),
+                (entry_pos, entry_sz, entry_hdr),
+            ]
+            insert_at = entry_pos + entry_sz
+            return _splice_with_ancestors(mov_bytes, ancestors, insert_at, insert_at, ngst)
+
+    raise RuntimeError("Missing 'apac' sample entry in spatial_muxer output")
+
+
+def _inject_audiomix_meta_into_mov(mov_bytes: bytes, audio_mix_mode: str) -> bytes:
+    """
+    Merge 'com.apple.photos.audiomix' into moov/meta (mdta keys/ilst) while preserving
+    all existing metadata entries (make, model, software, creationDate, location).
+    """
+    moov_info = next((b for b in _iter_boxes(mov_bytes, 0, len(mov_bytes)) if b[3] == b'moov'), None)
+    if moov_info is None:
+        raise RuntimeError("Missing 'moov' atom")
+    moov_pos, moov_sz, moov_hdr, _ = moov_info
+
+    key_name = b'com.apple.photos.audiomix'
+    value_bytes = (
+        f'enabled=1;default_mode={audio_mix_mode};'
+        'modes=Standard,In-Frame,Studio,Cinematic'
+    ).encode('utf-8')
+    data_box = struct.pack('>I4sII', 16 + len(value_bytes), b'data', 1, 0) + value_bytes
+
+    meta_info = next((b for b in _iter_boxes(mov_bytes, moov_pos + moov_hdr, moov_pos + moov_sz) if b[3] == b'meta'), None)
+    if meta_info is None:
+        # Build a fresh QuickTime meta box at the end of moov
+        hdlr_body = b'\x00\x00\x00\x00' + b'\x00\x00\x00\x00' + b'mdta' + b'\x00' * 12 + b'\x00'
+        hdlr = struct.pack('>I4s', 8 + len(hdlr_body), b'hdlr') + hdlr_body
         key_entry = struct.pack('>I4s', 8 + len(key_name), b'mdta') + key_name
-        key_entries.append(key_entry)
+        keys_box = struct.pack('>I4sII', 16 + len(key_entry), b'keys', 0, 1) + key_entry
+        ilst_entry = struct.pack('>II', 8 + len(data_box), 1) + data_box
+        ilst_box = struct.pack('>I4s', 8 + len(ilst_entry), b'ilst') + ilst_entry
+        meta_body = hdlr + keys_box + ilst_box
+        meta_box = struct.pack('>I4s', 8 + len(meta_body), b'meta') + meta_body
+        insert_at = moov_pos + moov_sz
+        return _splice_with_ancestors(
+            mov_bytes, [(moov_pos, moov_sz, moov_hdr)], insert_at, insert_at, meta_box
+        )
 
-        value_bytes = value.encode('utf-8')
-        data_box = struct.pack('>I4sII', 16 + len(value_bytes), b'data', 1, 0) + value_bytes
-        ilst_entry = struct.pack('>I', 8 + len(data_box)) + struct.pack('>I', idx) + data_box
-        ilst_entries.append(ilst_entry)
+    meta_pos, meta_sz, meta_hdr, _ = meta_info
+    meta_content_start = meta_pos + meta_hdr
+    meta_prefix = b''
+    # Handle both QuickTime 'meta' (children immediately follow header) and ISO BMFF FullBox 'meta'
+    if mov_bytes[meta_content_start:meta_content_start + 4] == b'\x00\x00\x00\x00':
+        meta_prefix = b'\x00\x00\x00\x00'
+        meta_content_start += 4
 
-    keys_box = _mov_box(b'keys',
-                        _mov_full(0),
-                        struct.pack('>I', len(key_entries)),
-                        *key_entries)
-    ilst_box = _mov_box(b'ilst', *ilst_entries)
-    hdlr = _build_hdlr(b'mdta', '')
+    meta_children = list(_iter_boxes(mov_bytes, meta_content_start, meta_pos + meta_sz))
+    keys_info = next((b for b in meta_children if b[3] == b'keys'), None)
+    ilst_info = next((b for b in meta_children if b[3] == b'ilst'), None)
 
-    return _mov_box(b'meta', hdlr, keys_box, ilst_box)
+    if keys_info is None or ilst_info is None:
+        raise RuntimeError("Existing 'meta' atom is missing 'keys' or 'ilst'")
 
+    # Parse existing keys
+    kp, ks, kh, _ = keys_info
+    key_count = struct.unpack('>I', mov_bytes[kp + kh + 4:kp + kh + 8])[0]
+    raw_keys: List[bytes] = []
+    pos = kp + kh + 8
+    target_idx: Optional[int] = None
+    for idx in range(1, key_count + 1):
+        ksz = struct.unpack('>I', mov_bytes[pos:pos + 4])[0]
+        raw_k = mov_bytes[pos:pos + ksz]
+        raw_keys.append(raw_k)
+        if mov_bytes[pos + 4:pos + 8] == b'mdta' and mov_bytes[pos + 8:pos + ksz] == key_name:
+            target_idx = idx
+        pos += ksz
 
-def _patch_stereo_track_tkhd(video_bytes: bytes, audio_trak) -> bytes:
-    """Set alternate_group = 1 and flags = 0x000003 on the stereo audio track."""
-    p, s, h = audio_trak
-    trak_raw = bytearray(video_bytes[p:p + s])
-    tkhd = _mov_child(video_bytes, p + h, p + s, b'tkhd')
-    if tkhd is None:
-        return bytes(trak_raw)
-    tp, ts_box, th = tkhd
-    rel = tp - p
-    ver = trak_raw[rel + th]
+    if target_idx is None:
+        raw_keys.append(struct.pack('>I4s', 8 + len(key_name), b'mdta') + key_name)
+        target_idx = len(raw_keys)
 
-    # Flags: bytes 1-3 of fullbox = 0x000003
-    trak_raw[rel + th + 1] = 0x00
-    trak_raw[rel + th + 2] = 0x00
-    trak_raw[rel + th + 3] = 0x03
+    keys_payload = b''.join(raw_keys)
+    new_keys = struct.pack('>I4sII', 16 + len(keys_payload), b'keys', 0, len(raw_keys)) + keys_payload
 
-    # alternate_group field offset
-    if ver == 0:
-        ag_off = rel + th + 4 + 20 + 8 + 2
+    # Parse existing ilst items and replace or append target_idx
+    ip, isz, ih, _ = ilst_info
+    raw_ilst: List[bytes] = []
+    replaced = False
+    pos = ip + ih
+    new_ilst_item = struct.pack('>II', 8 + len(data_box), target_idx) + data_box
+    while pos + 8 <= ip + isz:
+        esz, eidx = struct.unpack('>II', mov_bytes[pos:pos + 8])
+        if esz < 8 or pos + esz > ip + isz:
+            break
+        if eidx == target_idx:
+            raw_ilst.append(new_ilst_item)
+            replaced = True
+        else:
+            raw_ilst.append(mov_bytes[pos:pos + esz])
+        pos += esz
+    if not replaced:
+        raw_ilst.append(new_ilst_item)
+
+    ilst_payload = b''.join(raw_ilst)
+    new_ilst = struct.pack('>I4s', 8 + len(ilst_payload), b'ilst') + ilst_payload
+
+    # Reassemble meta children preserving order and any other sub-boxes (e.g. hdlr)
+    rebuilt_children: List[bytes] = []
+    for cp, csz, _, ct in meta_children:
+        if ct == b'keys':
+            rebuilt_children.append(new_keys)
+        elif ct == b'ilst':
+            rebuilt_children.append(new_ilst)
+        else:
+            rebuilt_children.append(mov_bytes[cp:cp + csz])
+
+    new_meta_body = meta_prefix + b''.join(rebuilt_children)
+    if meta_hdr == 16:
+        new_meta = struct.pack('>I4sQ', 1, b'meta', 16 + len(new_meta_body)) + new_meta_body
     else:
-        ag_off = rel + th + 4 + 32 + 8 + 2
-    struct.pack_into('>H', trak_raw, ag_off, 1)
-    return bytes(trak_raw)
+        new_meta = struct.pack('>I4s', 8 + len(new_meta_body), b'meta') + new_meta_body
+
+    return _splice_with_ancestors(
+        mov_bytes, [(moov_pos, moov_sz, moov_hdr)], meta_pos, meta_pos + meta_sz, new_meta
+    )
+
+
+def _shift_chunk_offsets_if_needed(mov_bytes: bytes, old_moov_end: int, delta: int) -> bytes:
+    """
+    If 'moov' appeared before 'mdat', shift all stco/co64 entries inside 'moov' by `delta`.
+    """
+    if delta == 0:
+        return mov_bytes
+    mdat_info = next((b for b in _iter_boxes(mov_bytes, 0, len(mov_bytes)) if b[3] == b'mdat'), None)
+    moov_info = next((b for b in _iter_boxes(mov_bytes, 0, len(mov_bytes)) if b[3] == b'moov'), None)
+    if mdat_info is None or moov_info is None:
+        return mov_bytes
+    if mdat_info[0] < moov_info[0]:
+        return mov_bytes  # mdat precedes moov; chunk offsets unchanged
+
+    moov_pos, moov_sz, moov_hdr, _ = moov_info
+    ba = bytearray(mov_bytes)
+    for trak_pos, trak_sz, trak_hdr, trak_t in _iter_boxes(mov_bytes, moov_pos + moov_hdr, moov_pos + moov_sz):
+        if trak_t != b'trak':
+            continue
+        mdia = next((b for b in _iter_boxes(mov_bytes, trak_pos + trak_hdr, trak_pos + trak_sz) if b[3] == b'mdia'), None)
+        if not mdia:
+            continue
+        minf = next((b for b in _iter_boxes(mov_bytes, mdia[0] + mdia[2], mdia[0] + mdia[1]) if b[3] == b'minf'), None)
+        if not minf:
+            continue
+        stbl = next((b for b in _iter_boxes(mov_bytes, minf[0] + minf[2], minf[0] + minf[1]) if b[3] == b'stbl'), None)
+        if not stbl:
+            continue
+        for sub_pos, sub_sz, sub_hdr, sub_t in _iter_boxes(mov_bytes, stbl[0] + stbl[2], stbl[0] + stbl[1]):
+            if sub_t == b'stco':
+                count = struct.unpack('>I', ba[sub_pos + sub_hdr + 4:sub_pos + sub_hdr + 8])[0]
+                base = sub_pos + sub_hdr + 8
+                for i in range(count):
+                    off = struct.unpack_from('>I', ba, base + i * 4)[0]
+                    if off >= old_moov_end:
+                        struct.pack_into('>I', ba, base + i * 4, off + delta)
+            elif sub_t == b'co64':
+                count = struct.unpack('>I', ba[sub_pos + sub_hdr + 4:sub_pos + sub_hdr + 8])[0]
+                base = sub_pos + sub_hdr + 8
+                for i in range(count):
+                    off = struct.unpack_from('>Q', ba, base + i * 8)[0]
+                    if off >= old_moov_end:
+                        struct.pack_into('>Q', ba, base + i * 8, off + delta)
+    return bytes(ba)
+
+
+# ---------------------------------------------------------------------------
+# Spatial Muxer Binary Resolution
+# ---------------------------------------------------------------------------
+
+def _find_or_build_spatial_muxer() -> str:
+    """
+    Locate compiled `spatial_muxer` executable, or compile `spatial_muxer.swift`
+    on the fly into a cached temp binary.
+    """
+    candidates = [
+        _DIR / 'spatial_muxer',
+        _DIR.parent.parent / 'MacOS' / 'spatial_muxer',
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+
+    swift_src = _DIR / 'spatial_muxer.swift'
+    if not swift_src.is_file():
+        raise RuntimeError("Missing spatial_muxer binary and spatial_muxer.swift source")
+
+    cached_bin = Path(tempfile.gettempdir()) / 'auralens_spatial_muxer'
+    needs_compile = (
+        not cached_bin.is_file()
+        or cached_bin.stat().st_mtime < swift_src.stat().st_mtime
+    )
+    if needs_compile:
+        print("[video_spatial_engine] Compiling spatial_muxer.swift on first run...")
+        mod_cache = Path(tempfile.gettempdir()) / 'auralens_swift_modcache'
+        mod_cache.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [
+                'swiftc', '-O',
+                '-module-cache-path', str(mod_cache),
+                '-framework', 'Foundation',
+                '-framework', 'AVFoundation',
+                '-framework', 'CoreMedia',
+                str(swift_src),
+                '-o', str(cached_bin),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed to compile spatial_muxer.swift: {res.stderr}")
+
+    return str(cached_bin)
 
 
 # ---------------------------------------------------------------------------
 # Main Unlock Pipeline
 # ---------------------------------------------------------------------------
 
-_PLACEHOLDER_TAG = 0xDEAD0000
+def _detect_input_suffix(video_bytes: bytes) -> str:
+    """Detect QuickTime MOV vs MP4/M4V from container header."""
+    header = video_bytes[:32]
+    if b'qt  ' in header:
+        return '.mov'
+    return '.mp4'
+
 
 def unlock_video_spatial_audio(
     video_bytes: bytes,
@@ -513,11 +433,10 @@ def unlock_video_spatial_audio(
     audio_mix_mode: str = 'In-Frame',
 ) -> bytes:
     """
-    Inject Spatial Audio APAC stream, TN3177 alternate groups, and Photos Audio Mix
-    metadata into a QuickTime MOV/MP4 video.
+    Synthesize Spatial Audio (APAC) + Cinematic Audio Mix metadata into a QuickTime
+    MOV container using Apple's AVAssetWriter + ngst/audiomix atom patching.
     """
-    # Normalize mode to proper Title-Case matching Apple's internal presets
-    mode_map = {
+    mode_map: Dict[str, str] = {
         'in-frame': 'In-Frame',
         'standard': 'Standard',
         'studio': 'Studio',
@@ -525,247 +444,50 @@ def unlock_video_spatial_audio(
     }
     audio_mix_mode = mode_map.get(str(audio_mix_mode).lower(), 'In-Frame')
 
-    # Ensure device model is Audio-Mix capable (iPhone 16 or newer)
     if not any(x in str(model) for x in ['16', '17', '18', '19', '20', 'Ultra', 'Vision']):
         model = 'iPhone 17 Pro Max'
-    # 1. Parse input container from original bytes
-    moov, tracks = _mov_tracks(video_bytes)
-    mp, ms, mh = moov
 
-    video_trak = next((t for t in tracks if _mov_handler(video_bytes, t) == b'vide'), None)
-    audio_trak = next((t for t in tracks if _mov_handler(video_bytes, t) == b'soun'), None)
+    muxer_bin = _find_or_build_spatial_muxer()
+    in_suffix = _detect_input_suffix(video_bytes)
 
-    if video_trak is None:
-        raise RuntimeError("No video track found in input MOV")
+    in_path: Optional[str] = None
+    out_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=in_suffix, delete=False) as tf_in:
+            tf_in.write(video_bytes)
+            in_path = tf_in.name
+        out_path = in_path + '_spatial.mov'
 
-    # Locate mdat offset in the original file
-    mdat_offset = None
-    for p_box, s_box, h_box, t_box in _mov_boxes(video_bytes, 0, len(video_bytes)):
-        if t_box == b'mdat':
-            mdat_offset = p_box
-            break
-    if mdat_offset is None:
-        mdat_offset = mp + ms
+        print(f"[video_spatial_engine] Running spatial_muxer ({model}, mode={audio_mix_mode})...")
+        res = subprocess.run(
+            [muxer_bin, in_path, out_path, model, audio_mix_mode],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if res.returncode != 0 or not os.path.exists(out_path):
+            detail = (res.stderr or res.stdout or '').strip()
+            raise RuntimeError(f"spatial_muxer failed (code {res.returncode}): {detail}")
 
-    # Movie timing from mvhd
-    mvhd = _mov_child(video_bytes, mp + mh, mp + ms, b'mvhd')
-    mvhd_body = video_bytes[mvhd[0] + mvhd[2]:]
-    mvhd_ver = mvhd_body[0]
-    if mvhd_ver == 1:
-        movie_timescale = struct.unpack('>I', mvhd_body[28:32])[0]
-        movie_duration  = struct.unpack('>Q', mvhd_body[32:40])[0]
-    else:
-        movie_timescale = struct.unpack('>I', mvhd_body[12:16])[0]
-        movie_duration  = struct.unpack('>I', mvhd_body[16:20])[0]
+        raw_mov = Path(out_path).read_bytes()
+    finally:
+        for p in (in_path, out_path):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
-    duration_secs = movie_duration / movie_timescale if movie_timescale else 0
+    # Record initial moov end offset in case moov precedes mdat
+    orig_moov = next((b for b in _iter_boxes(raw_mov, 0, len(raw_mov)) if b[3] == b'moov'), None)
+    orig_moov_end = (orig_moov[0] + orig_moov[1]) if orig_moov else 0
 
-    # 2. Extract or synthesize audio from ORIGINAL bytes (before ftyp brand modification)
-    print(f"[video_spatial_engine] Processing audio ({duration_secs:.2f}s)...")
-    if audio_trak is not None:
-        stereo_pcm, sr = _decode_audio_to_pcm(video_bytes)
-    else:
-        stereo_pcm, sr = b'', 48000
+    patched = _inject_ngst_into_mov(raw_mov)
+    patched = _inject_audiomix_meta_into_mov(patched, audio_mix_mode)
+    patched = _shift_chunk_offsets_if_needed(patched, orig_moov_end, len(patched) - len(raw_mov))
 
-    if stereo_pcm:
-        wav_4ch = _build_ambisonics_wav(stereo_pcm, sr)
-    else:
-        wav_4ch = _silence_wav(max(0.1, duration_secs))
-
-    # 3. Encode APAC via afconvert
-    print("[video_spatial_engine] Encoding APAC via afconvert...")
-    apac_mp4 = _encode_apac(wav_4ch)
-
-    # 4. Extract APAC track components
-    apac_info = vse_extract = _extract_apac_track(apac_mp4)
-    samples = apac_info['samples']
-
-    # Canonical Apple track IDs:
-    #   Track 1: Video (ID=1)
-    #   Track 2: Stereo fallback audio (ID=2)
-    #   Track 3: Spatial APAC audio (ID=3)
-    #   Track 4: Cinematic Audio Metadata (ID=4)
-    #   Track 5+: Any remaining metadata tracks (excluding Live Photo)
-    stereo_track_id = 2
-    apac_track_id = 3
-    cinematic_meta_track_id = 4
-    PLACEHOLDER_APAC = _PLACEHOLDER_TAG + apac_track_id
-    PLACEHOLDER_META = _PLACEHOLDER_TAG + cinematic_meta_track_id
-
-    # 5. Build APAC trak with chan and ngst extension atoms
-    media_duration = sum(apac_info['deltas'])
-    movie_dur = int(media_duration * movie_timescale / apac_info['timescale']) if apac_info['timescale'] else movie_duration
-
-    apac_trak, apac_sample_blob = _build_apac_trak(
-        track_id          = apac_track_id,
-        stereo_track_id   = stereo_track_id,
-        stsd_entry        = apac_info['stsd_entry'],
-        samples           = samples,
-        deltas            = apac_info['deltas'],
-        media_timescale   = apac_info['timescale'],
-        movie_duration    = movie_dur,
-        movie_timescale   = movie_timescale,
-        sample_data_placeholder = PLACEHOLDER_APAC,
-    )
-
-    cinematic_meta_trak, meta_sample_payload = _build_cinematic_audio_metadata_trak(
-        track_id          = cinematic_meta_track_id,
-        movie_duration    = movie_duration,
-        movie_timescale   = movie_timescale,
-        sample_data_placeholder = PLACEHOLDER_META,
-        target_track_id   = 1,
-    )
-
-    # 6. Rebuild moov preserving strict track order:
-    #    vide (Track 1) -> stereo soun (Track 2) -> apac soun (Track 3) ->
-    #    cinematic audio meta (Track 4) -> metadata (Track 5+)
-    #    Live Photo metadata tracks (com.apple.quicktime.live-photo-info) are stripped so Photos
-    #    app categorizes the file strictly as a Video (type 2) rather than a Live Photo micro-video.
-    new_meta = _build_qt_meta(model, audio_mix_mode)
-
-    video_traks = []
-    audio_traks = []
-    other_traks = []
-    mvhd_raw = None
-
-    for p, s, h, t in _mov_boxes(video_bytes, mp + mh, mp + ms):
-        raw = video_bytes[p:p + s]
-        if t == b'mvhd':
-            mvhd_raw = raw
-        elif t == b'trak':
-            handler = _mov_handler(video_bytes, (p, s, h))
-            # Filter out Live Photo metadata tracks
-            if b'live-photo-info' in raw or b'live-photo' in raw:
-                print("[video_spatial_engine] Stripping Live Photo metadata track...")
-                continue
-            if handler == b'vide':
-                video_traks.append(raw)
-            elif handler == b'soun':
-                audio_traks.append(raw)
-            else:
-                other_traks.append(raw)
-        elif t in (b'meta', b'udta'):
-            continue  # Replaced with updated new_meta
-
-    # Patch stereo audio track: flags = 0x000003, alternate_group = 1, track_id = 2
-    patched_audio_traks = []
-    for raw in audio_traks:
-        tba = bytearray(raw)
-        tkhd_child = _mov_child(raw, 8, len(raw), b'tkhd')
-        if tkhd_child:
-            tp, ts, th = tkhd_child
-            v = tba[tp + th]
-            # Flags = 0x000003
-            tba[tp + th + 1] = 0x00
-            tba[tp + th + 2] = 0x00
-            tba[tp + th + 3] = 0x03
-            # track_id = 2
-            id_off = tp + th + 4 + (16 if v == 1 else 8)
-            struct.pack_into('>I', tba, id_off, stereo_track_id)
-            # alternate_group = 1
-            ag_off = tp + th + 4 + (32 if v == 1 else 20) + 8 + 2
-            struct.pack_into('>H', tba, ag_off, 1)
-        patched_audio_traks.append(bytes(tba))
-
-    # Renumber subsequent metadata tracks consecutively starting from Track 5
-    next_id = 5
-    patched_other_traks = []
-    for raw in other_traks:
-        tba = bytearray(raw)
-        tkhd_child = _mov_child(raw, 8, len(raw), b'tkhd')
-        if tkhd_child:
-            tp, ts, th = tkhd_child
-            v = tba[tp + th]
-            id_off = tp + th + 4 + (16 if v == 1 else 8)
-            struct.pack_into('>I', tba, id_off, next_id)
-            next_id += 1
-        patched_other_traks.append(bytes(tba))
-
-    parts = []
-    if mvhd_raw:
-        patched_mvhd = mvhd_raw[:-4] + struct.pack('>I', next_id)
-        parts.append(patched_mvhd)
-
-    parts.extend(video_traks)
-    parts.extend(patched_audio_traks)
-    parts.append(apac_trak)
-    parts.append(cinematic_meta_trak)
-    parts.extend(patched_other_traks)
-    parts.append(new_meta)
-
-    new_moov = _mov_box(b'moov', *parts)
-
-    # 7. Update ftyp in pre_moov to an ISO-BMFF brand (iso4)
-    # MediaToolbox bundles audio sample entries into VerbatimSampleDescription when ftyp
-    # major brand is 'qt  ', skipping SampleDescriptionExtensionAtoms (chan, ngst).
-    # Declaring 'iso4' enables CoreMedia's FigAudioFormatDescriptionGetCinematicAudioEffectEligibility.
-    pre_moov = bytearray(video_bytes[:mp])
-    for p, s, h, t in _mov_boxes(pre_moov, 0, min(len(pre_moov), 1024)):
-        if t == b'ftyp':
-            if pre_moov[p+h : p+h+4] == b'qt  ':
-                pre_moov[p+h : p+h+4] = b'iso4'
-            for comp_off in range(p + h + 8, p + s, 4):
-                if pre_moov[comp_off : comp_off + 4] == b'qt  ':
-                    pre_moov[comp_off : comp_off + 4] = b'iso4'
-            print("[video_spatial_engine] Patched pre_moov ftyp brand to iso4")
-            break
-    pre_moov = bytes(pre_moov)
-
-    # 8. Offset calculations for stco / co64
-    old_moov_size = ms
-    new_moov_size = len(new_moov)
-
-    # If mdat is before moov, mdat did not move -> stco_delta = 0
-    # If mdat is after moov, mdat shifted by (new_moov_size - old_moov_size)
-    if mdat_offset < mp:
-        stco_delta = 0
-        apac_data_offset = len(pre_moov) + new_moov_size + len(video_bytes[mp+ms:]) + 8
-    else:
-        stco_delta = new_moov_size - old_moov_size
-        apac_data_offset = len(pre_moov) + new_moov_size + (len(video_bytes) - mp - ms) + 8
-
-    meta_data_offset = apac_data_offset + len(apac_sample_blob)
-
-    # Patch stco / co64 boxes in new_moov
-    new_moov_ba = bytearray(new_moov)
-    for box_name, entry_fmt, entry_sz in [(b'stco', '>I', 4), (b'co64', '>Q', 8)]:
-        idx = 0
-        while True:
-            pos = new_moov_ba.find(box_name, idx)
-            if pos == -1:
-                break
-            if pos < 4:
-                idx = pos + 1
-                continue
-            box_start = pos - 4
-            box_size = struct.unpack('>I', new_moov_ba[box_start:box_start+4])[0]
-            if box_size < 16 or box_start + box_size > len(new_moov_ba):
-                idx = pos + 1
-                continue
-            body_start = pos + 8  # skip box header and fullbox ver/flags
-            count = struct.unpack('>I', new_moov_ba[body_start:body_start+4])[0]
-            body_start += 4
-            for i in range(count):
-                off = struct.unpack(entry_fmt, new_moov_ba[body_start + i*entry_sz:body_start + (i+1)*entry_sz])[0]
-                if off == PLACEHOLDER_APAC:
-                    struct.pack_into(entry_fmt, new_moov_ba, body_start + i*entry_sz, apac_data_offset)
-                elif off == PLACEHOLDER_META:
-                    struct.pack_into(entry_fmt, new_moov_ba, body_start + i*entry_sz, meta_data_offset)
-                elif off > 0 and off < _PLACEHOLDER_TAG:
-                    if stco_delta != 0:
-                        struct.pack_into(entry_fmt, new_moov_ba, body_start + i*entry_sz, off + stco_delta)
-            idx = pos + 4
-
-    new_moov = bytes(new_moov_ba)
-
-    # 9. Assemble final QuickTime/ISO container
-    post_moov = video_bytes[mp + ms:]
-    combined_mdat = _mov_box(b'mdat', apac_sample_blob + meta_sample_payload)
-
-    result = pre_moov + new_moov + post_moov + combined_mdat
-    print(f"[video_spatial_engine] Successfully synthesized {len(result)} bytes "
-          f"(tracks: {next_id-1}, stco_delta: {stco_delta:+}, apac_offset: {apac_data_offset})")
-    return result
+    print(f"[video_spatial_engine] Successfully synthesized {len(patched)} bytes (Spatial Audio Ready)")
+    return patched
 
 
 if __name__ == '__main__':
@@ -774,7 +496,7 @@ if __name__ == '__main__':
         sys.exit(1)
     in_bytes = open(sys.argv[1], 'rb').read()
     model_arg = sys.argv[3] if len(sys.argv) > 3 else 'iPhone 17 Pro Max'
-    mode_arg  = sys.argv[4] if len(sys.argv) > 4 else 'In-Frame'
+    mode_arg = sys.argv[4] if len(sys.argv) > 4 else 'In-Frame'
     out_bytes = unlock_video_spatial_audio(in_bytes, model_arg, mode_arg)
     open(sys.argv[2], 'wb').write(out_bytes)
     print(f"Done: {sys.argv[1]} -> {sys.argv[2]} ({len(out_bytes)} bytes)")

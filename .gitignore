@@ -3,3 +3,6 @@ __pycache__/
 .DS_Store
 server.log
 *.log
+build/
+dist/
+/spatial_muxer

@@ -80,8 +80,17 @@ document.addEventListener('DOMContentLoaded', () => {
   const chkUnlockSpatialAudio = document.getElementById('chkUnlockSpatialAudio');
 
   const btnProcessAndDownload = document.getElementById('btnProcessAndDownload');
+  const btnNativeAirDrop = document.getElementById('btnNativeAirDrop');
   const btnDownloadAllZip = document.getElementById('btnDownloadAllZip');
   const btnToggleBeforeAfter = document.getElementById('btnToggleBeforeAfter');
+
+  const nativeEnv = window.__AURALENS_NATIVE__ || null;
+  if (nativeEnv) {
+    document.body.classList.add('native-macos');
+    if (btnNativeAirDrop) {
+      btnNativeAirDrop.style.display = 'inline-flex';
+    }
+  }
 
   // Modals & Camera
   const btnOpenVirtualCamera = document.getElementById('btnOpenVirtualCamera');
@@ -152,6 +161,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const card = document.createElement('div');
       card.className = `style-card ${key === state.selectedStyle ? 'active' : ''}`;
       card.dataset.style = key;
+      card.title = style.description || style.name;
 
       card.innerHTML = `
         <div class="style-color-dot" style="background:${dotColors[key] || '#fff'};"></div>
@@ -249,7 +259,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   chkUnlockPortrait.addEventListener('change', (e) => {
     state.unlockPortrait = e.target.checked;
-    portraitOptionsGroup.style.display = e.target.checked ? 'block' : 'none';
+    portraitOptionsGroup.style.display = e.target.checked ? '' : 'none';
   });
 
   chkUnlockTexture.addEventListener('change', (e) => {
@@ -300,30 +310,75 @@ document.addEventListener('DOMContentLoaded', () => {
     audioEngine.setMode(state.activeAudioMode, state.audioIntensity);
   });
 
-  // Segmented Mode Switcher
-  const modeBtns = document.querySelectorAll('.mode-btn');
-  modeBtns.forEach(btn => {
-    btn.addEventListener('click', () => {
-      modeBtns.forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const mode = btn.dataset.mode;
-      state.activeMode = mode;
+  // Studio Mode Switching & In-Place Metadata Inspector
+  const inspectorModeTitle = document.getElementById('inspectorModeTitle');
+  const btnToggleMetadata = document.getElementById('btnToggleMetadata');
+  const outputFormatCol = document.getElementById('outputFormatCol');
 
-      photoControls.style.display = mode === 'photo' ? 'block' : 'none';
-      videoControls.style.display = mode === 'video' ? 'block' : 'none';
-      metadataLab.style.display = mode === 'metadata' ? 'block' : 'none';
+  function setModeActive(mode) {
+    state.activeMode = mode;
 
+    photoControls.style.display = mode === 'photo' ? 'block' : 'none';
+    videoControls.style.display = mode === 'video' ? 'block' : 'none';
+    metadataLab.style.display = mode === 'metadata' ? 'block' : 'none';
+
+    if (mode === 'metadata') {
+      updateMetadataLab();
+    }
+    if (btnToggleMetadata) {
+      btnToggleMetadata.classList.toggle('active', mode === 'metadata');
+    }
+    if (inspectorModeTitle) {
       if (mode === 'metadata') {
-        updateMetadataLab();
+        inspectorModeTitle.textContent = 'Metadata Inspector';
+      } else if (mode === 'video') {
+        inspectorModeTitle.textContent = 'Video Audio Mix';
+      } else {
+        inspectorModeTitle.textContent = 'Photo Options';
       }
+    }
+  }
+
+  if (btnToggleMetadata) {
+    btnToggleMetadata.addEventListener('click', () => {
+      const current = state.files[state.activeIndex];
+      const baseMode = current && current.isVideo ? 'video' : 'photo';
+      setModeActive(state.activeMode === 'metadata' ? baseMode : 'metadata');
     });
-  });
+  }
+
+  window.__nativeToolbarAction = (act) => {
+    if (act === 'camera' && btnOpenVirtualCamera) {
+      btnOpenVirtualCamera.click();
+    } else if (act === 'guide' && guideModal) {
+      guideModal.classList.add('active');
+    } else if (act === 'legal' && legalModal) {
+      legalModal.classList.add('active');
+    }
+  };
 
   /* ==========================================================================
      File Loading & Conversion Handling
      ========================================================================== */
 
-  dropzone.addEventListener('click', () => fileInput.click());
+  const btnAddMedia = document.getElementById('btnAddMedia');
+  if (btnAddMedia) {
+    btnAddMedia.addEventListener('click', () => {
+      fileInput.value = '';
+      fileInput.click();
+    });
+  }
+
+  fileInput.addEventListener('click', (e) => {
+    e.stopPropagation();
+  });
+
+  dropzone.addEventListener('click', (e) => {
+    if (e.target !== fileInput) {
+      fileInput.value = '';
+      fileInput.click();
+    }
+  });
 
   dropzone.addEventListener('dragover', (e) => {
     e.preventDefault();
@@ -342,9 +397,23 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+  });
+
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    if (e.target && dropzone.contains(e.target)) return;
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFiles(Array.from(e.dataTransfer.files));
+    }
+  });
+
   fileInput.addEventListener('change', (e) => {
-    if (e.target.files && e.target.files.length > 0) {
-      handleFiles(Array.from(e.target.files));
+    const picked = Array.from(e.target.files || []);
+    fileInput.value = '';
+    if (picked.length > 0) {
+      handleFiles(picked);
     }
   });
 
@@ -442,6 +511,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function handleFiles(files) {
+    const startIdx = state.files.length;
     showToast(`Loading ${files.length} file(s)...`);
 
     for (let i = 0; i < files.length; i++) {
@@ -498,7 +568,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     renderBatchList();
-    selectActiveFile(state.files.length - files.length); // Select first newly added file
+    if (state.files.length > startIdx) {
+      selectActiveFile(startIdx); // Select first newly added file
+    }
   }
 
   function blobToDataUrl(blob) {
@@ -570,13 +642,29 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   btnClearBatch.addEventListener('click', () => {
+    state.files.forEach((f) => {
+      if (f && typeof f.origDataUrl === 'string' && f.origDataUrl.startsWith('blob:')) {
+        try { URL.revokeObjectURL(f.origDataUrl); } catch (_e) {}
+      }
+    });
+    fileInput.value = '';
+    videoPlayer.pause();
+    videoPlayer.removeAttribute('src');
+    videoPlayer.load();
+    const ctx = photoCanvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, photoCanvas.width, photoCanvas.height);
+    }
     state.files = [];
     state.activeIndex = 0;
     currentImageElement = null;
+    document.body.classList.add('empty-state');
+    dropzone.style.display = '';
     mediaStageArea.classList.remove('active');
     photoCanvas.style.display = 'none';
     videoPlayer.style.display = 'none';
     renderBatchList();
+    updateMetadataLab();
     showToast('Batch cleared');
   });
 
@@ -585,11 +673,14 @@ document.addEventListener('DOMContentLoaded', () => {
     state.activeIndex = index;
     const fileObj = state.files[index];
 
+    document.body.classList.remove('empty-state');
+    dropzone.style.display = 'none';
     mediaStageArea.classList.add('active');
     renderBatchList();
 
     if (fileObj.isVideo) {
-      // Switch UI to Video mode
+      // Switch UI to Video options
+      if (outputFormatCol) outputFormatCol.style.display = 'none';
       setModeActive('video');
       photoCanvas.style.display = 'none';
       videoPlayer.style.display = 'block';
@@ -602,7 +693,8 @@ document.addEventListener('DOMContentLoaded', () => {
         audioEngine.resume();
       };
     } else {
-      // Switch UI to Photo mode
+      // Switch UI to Photo options
+      if (outputFormatCol) outputFormatCol.style.display = '';
       setModeActive('photo');
       videoPlayer.style.display = 'none';
       photoCanvas.style.display = 'block';
@@ -617,17 +709,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     updateMetadataLab();
-  }
-
-  function setModeActive(mode) {
-    modeBtns.forEach(b => {
-      if (b.dataset.mode === mode) b.classList.add('active');
-      else b.classList.remove('active');
-    });
-    state.activeMode = mode;
-    photoControls.style.display = mode === 'photo' ? 'block' : 'none';
-    videoControls.style.display = mode === 'video' ? 'block' : 'none';
-    metadataLab.style.display = mode === 'metadata' ? 'block' : 'none';
   }
 
   /* ==========================================================================
@@ -704,225 +785,122 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  btnProcessAndDownload.addEventListener('click', async () => {
-    if (state.files.length === 0) {
-      showToast('Please upload a photo or video first!', '⚠️');
-      return;
-    }
-
-    const current = state.files[state.activeIndex];
-    btnProcessAndDownload.disabled = true;
-    btnProcessAndDownload.innerHTML = `<span>Processing & Injecting Metadata...</span>`;
-
-    try {
-      const baseName = current.name.replace(/\.[^/.]+$/, '');
-      const profile = metadataEngine.profiles[state.selectedDevice] || metadataEngine.profiles['iphone-16-pro'];
-      const modelTag = profile.model.replace(/\s+/g, '');
-
-      if (current.isVideo) {
-        // Video Processing: Inject genuine 4-Channel APAC Spatial Audio & TN3177 Alternate Group
-        try {
-          const metaPayload = {
-            model: profile.model || 'iPhone 17 Pro Max',
-            software: profile.software || '27.2',
-            base_name: `${baseName}-${modelTag}`,
-            audio_mode: (state.activeAudioMode || 'in-frame').toLowerCase()
-          };
-
-          const resp = await fetch('/api/export-video', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'X-Photo-Meta': JSON.stringify(metaPayload)
-            },
-            body: current.rawBuffer || current.buffer
-          });
-
-          if (resp.ok) {
-            const videoBlob = await resp.blob();
-            downloadBlob(videoBlob, `${baseName}-${modelTag}.mov`);
-            showToast(`Downloaded ${baseName}-${modelTag}.mov! Unlocked with 4-channel Spatial Audio & Audio Mix!`, '✓');
-          } else {
-            throw new Error(`Server export failed with status ${resp.status}`);
-          }
-        } catch (err) {
-          console.warn('Backend spatial audio export failed, falling back to client metadata:', err);
-          const injectedBlob = await metadataEngine.injectVideoMetadata(current.buffer, {
-            deviceProfile: state.selectedDevice,
-            unlockSpatialAudio: state.unlockSpatialAudio,
-            audioMixDefault: state.activeAudioMode.toUpperCase()
-          });
-          downloadBlob(injectedBlob, `${baseName}-${modelTag}.mov`);
-          showToast(`Video downloaded with client-side metadata atoms.`, '⚠️');
-        }
-      } else {
-        // Image Processing
-        let sourceJpegDataUrl;
-        if (state.renderStyle) {
-          // Export rendered canvas
-          sourceJpegDataUrl = photoCanvas.toDataURL('image/jpeg', 0.98);
-        } else {
-          // Untouched pixels
-          sourceJpegDataUrl = current.origDataUrl;
-        }
-
-        const result = metadataEngine.injectJpegMetadata(sourceJpegDataUrl, {
-          deviceProfile: state.selectedDevice,
-          photographicStyle: state.selectedStyle,
-          tone: state.toneBias,
-          color: state.colorBias,
-          intensity: state.intensity,
-          unlockPortrait: state.unlockPortrait,
-          portraitMode: parseInt(selectPortraitLighting.value, 10),
-          unlockTexture: state.unlockTexture,
-          unlockSpatial: state.unlockSpatial,
-          unlockProRaw: state.unlockProRaw,
-          removeLocation: state.removeLocation
-        });
-
-        // 1. Generate Apple .AAE Sidecar for native Apple Photos editing
-        const aaeContent = metadataEngine.createAppleAaeSidecar({
-          deviceProfile: state.selectedDevice,
-          photographicStyle: state.selectedStyle,
-          tone: state.toneBias,
-          color: state.colorBias,
-          intensity: state.intensity,
-          unlockPortrait: state.unlockPortrait,
-          portraitMode: parseInt(selectPortraitLighting.value, 10),
-          aperture: state.aperture
-        });
-
-        const chosenFormat = selectFormat ? selectFormat.value : 'heic';
-        const styleObj = metadataEngine.styles[state.selectedStyle] || metadataEngine.styles['amber'];
-
-        if (chosenFormat === 'heic' && window.location.protocol.startsWith('http')) {
-          // ── STANDALONE HEIC MODE (Direct AirDrop to iPhone Photos App) ──
-          // Downloads ONLY the single .heic file with embedded Apple 0x0054 MakerNote
-          // AirDropping a single .heic file lands straight into the iOS Photos camera roll!
-          try {
-            const isHeicSrc = current.rawBuffer && (current.isHeic || (current.file && current.file.name.match(/\.(heic|heif)$/i)));
-            let uploadBlob;
-            let uploadContentType;
-
-            if (isHeicSrc) {
-              uploadBlob = new Blob([current.rawBuffer], { type: 'image/heic' });
-              uploadContentType = 'image/heic';
-            } else {
-              const byteString = atob(result.dataUrl.split(',')[1]);
-              const ab = new ArrayBuffer(byteString.length);
-              const ia = new Uint8Array(ab);
-              for (let i = 0; i < byteString.length; i++) {
-                ia[i] = byteString.charCodeAt(i);
-              }
-              uploadBlob = new Blob([ab], { type: 'image/jpeg' });
-              uploadContentType = 'image/jpeg';
-            }
-
-            const metaPayload = {
-              make: profile.make || 'Apple',
-              model: profile.model,
-              software: profile.software,
-              base_name: `${baseName}-${modelTag}`,
-              style_key: state.selectedStyle || 'amber',
-              style_name: styleObj ? styleObj.name : 'Amber',
-              style_index: styleObj ? styleObj.id : 4,
-              style_version: profile.makerNoteVersion || 27,
-              tone: Number((state.toneBias / 100).toFixed(2)),
-              color: Number((state.colorBias / 100).toFixed(2)),
-              intensity: Number(state.intensity.toFixed(2)),
-              portrait: state.unlockPortrait,
-              portrait_mode: parseInt(selectPortraitLighting.value, 10) || 1,
-              aperture: state.aperture || 2.8,
-              width: currentImageElement.naturalWidth || 4032,
-              height: currentImageElement.naturalHeight || 3024
-            };
-
-            const resp = await fetch('/api/export-heic', {
-              method: 'POST',
-              headers: {
-                'Content-Type': uploadContentType,
-                'X-Photo-Meta': JSON.stringify(metaPayload)
-              },
-              body: uploadBlob
-            });
-
-            if (resp.ok) {
-              const heicBlob = await resp.blob();
-              downloadBlob(heicBlob, `${baseName}-${modelTag}.heic`);
-              showToast(`Downloaded ${baseName}-${modelTag}.heic! AirDrop this single file to your iPhone to open directly in Photos.`, '✓');
-            } else {
-              // Server-side failure → fallback: JPEG
-              downloadDataUrl(result.dataUrl, `${baseName}-${modelTag}.jpg`);
-              showToast('HEIC export server error — downloaded JPEG instead.', '⚠️');
-            }
-          } catch (e) {
-            console.warn('HEIC export endpoint error, falling back to JPEG:', e);
-            downloadDataUrl(result.dataUrl, `${baseName}-${modelTag}.jpg`);
-            showToast('HEIC export error — downloaded JPEG instead.', '⚠️');
-          }
-        } else {
-          // ── JPEG / AAE BUNDLE MODE ──
-          downloadDataUrl(result.dataUrl, `${baseName}-${modelTag}.jpg`);
-          const aaeBlob = new Blob([aaeContent], { type: 'application/xml' });
-          setTimeout(() => downloadBlob(aaeBlob, `${baseName}-${modelTag}.AAE`), 300);
-          showToast(`Downloaded ${baseName}-${modelTag}.jpg + .AAE sidecar for Mac Photos / iCloud!`, '✓');
-        }
-      }
-    } catch (err) {
-      console.error('Processing error:', err);
-      showToast('Error processing metadata: ' + err.message, '⚠️');
-    } finally {
-      btnProcessAndDownload.disabled = false;
-      btnProcessAndDownload.innerHTML = `
+  const PRIMARY_EXPORT_BTN_HTML = `
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
           <polyline points="7 10 12 15 17 10"></polyline>
           <line x1="12" y1="15" x2="12" y2="3"></line>
         </svg>
-        AirDrop to iPhone (Single .HEIC)
+        ${nativeEnv ? 'Save Exported File' : 'AirDrop to iPhone (Single .HEIC)'}
       `;
-    }
-  });
+  if (nativeEnv) {
+    btnProcessAndDownload.innerHTML = PRIMARY_EXPORT_BTN_HTML;
+  }
+  const AIRDROP_BTN_HTML = `
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4.93 19.07a10 10 0 0 1 0-14.14"></path>
+          <path d="M7.76 16.24a6 6 0 0 1 0-8.48"></path>
+          <circle cx="12" cy="12" r="2"></circle>
+          <path d="M16.24 7.76a6 6 0 0 1 0 8.48"></path>
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+        </svg>
+        Send via AirDrop
+      `;
 
-  // AirDrop Package (.zip) Download
-  const btnDownloadAirDropZip = document.getElementById('btnDownloadAirDropZip');
-  if (btnDownloadAirDropZip) {
-    btnDownloadAirDropZip.addEventListener('click', async () => {
-      if (state.files.length === 0) {
-        showToast('Please upload a photo first!', '⚠️');
-        return;
-      }
+  async function dataUrlToBlob(dataUrl) {
+    const resp = await fetch(dataUrl);
+    return await resp.blob();
+  }
 
-      const current = state.files[state.activeIndex];
-      btnDownloadAirDropZip.disabled = true;
-      btnDownloadAirDropZip.innerHTML = `<span>Packing AirDrop ZIP...</span>`;
+  /**
+   * Build the processed export artifact (single blob, or photo+AAE pair in JPEG bundle mode)
+   * without duplicating video/photo payload logic across Download and AirDrop actions.
+   */
+  async function exportActiveMediaBlob({ preferHeic = false } = {}) {
+    const current = state.files[state.activeIndex];
+    const baseName = current.name.replace(/\.[^/.]+$/, '');
+    const profile = metadataEngine.profiles[state.selectedDevice] || metadataEngine.profiles['iphone-18-pro'] || metadataEngine.profiles['iphone-16-pro'];
+    const modelTag = profile.model.replace(/\s+/g, '');
 
+    if (current.isVideo) {
       try {
-        const baseName = current.name.replace(/\.[^/.]+$/, '');
-        const profile = metadataEngine.profiles[state.selectedDevice] || metadataEngine.profiles['iphone-18-pro'];
-        const modelTag = profile.model.replace(/\s+/g, '');
+        const metaPayload = {
+          model: profile.model || 'iPhone 17 Pro Max',
+          software: profile.software || '27.2',
+          base_name: `${baseName}-${modelTag}`,
+          audio_mode: (state.activeAudioMode || 'in-frame').toLowerCase()
+        };
 
-        let sourceJpegDataUrl;
-        if (state.renderStyle) {
-          sourceJpegDataUrl = photoCanvas.toDataURL('image/jpeg', 0.98);
-        } else {
-          sourceJpegDataUrl = current.origDataUrl;
-        }
-
-        const result = metadataEngine.injectJpegMetadata(sourceJpegDataUrl, {
-          deviceProfile: state.selectedDevice,
-          photographicStyle: state.selectedStyle,
-          tone: state.toneBias,
-          color: state.colorBias,
-          intensity: state.intensity,
-          unlockPortrait: state.unlockPortrait,
-          portraitMode: parseInt(selectPortraitLighting.value, 10),
-          unlockTexture: state.unlockTexture,
-          unlockSpatial: state.unlockSpatial,
-          unlockProRaw: state.unlockProRaw,
-          removeLocation: state.removeLocation
+        const resp = await fetch('/api/export-video', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Photo-Meta': JSON.stringify(metaPayload)
+          },
+          body: current.rawBuffer || current.buffer
         });
 
+        if (resp.ok) {
+          const videoBlob = await resp.blob();
+          return {
+            blob: videoBlob,
+            filename: `${baseName}-${modelTag}.mov`,
+            toastMessage: `Downloaded ${baseName}-${modelTag}.mov! Unlocked with 4-channel Spatial Audio & Audio Mix!`,
+            toastIcon: '✓'
+          };
+        }
+        throw new Error(`Server export failed with status ${resp.status}`);
+      } catch (err) {
+        console.warn('Backend spatial audio export failed, falling back to client metadata:', err);
+        const injectedBlob = await metadataEngine.injectVideoMetadata(current.buffer, {
+          deviceProfile: state.selectedDevice,
+          unlockSpatialAudio: state.unlockSpatialAudio,
+          audioMixDefault: state.activeAudioMode.toUpperCase()
+        });
+        return {
+          blob: injectedBlob,
+          filename: `${baseName}-${modelTag}.mov`,
+          toastMessage: `Video downloaded with client-side metadata atoms.`,
+          toastIcon: '⚠️'
+        };
+      }
+    }
+
+    // Image Processing
+    const sourceJpegDataUrl = state.renderStyle
+      ? photoCanvas.toDataURL('image/jpeg', 0.98)
+      : current.origDataUrl;
+
+    const result = metadataEngine.injectJpegMetadata(sourceJpegDataUrl, {
+      deviceProfile: state.selectedDevice,
+      photographicStyle: state.selectedStyle,
+      tone: state.toneBias,
+      color: state.colorBias,
+      intensity: state.intensity,
+      unlockPortrait: state.unlockPortrait,
+      portraitMode: parseInt(selectPortraitLighting.value, 10),
+      unlockTexture: state.unlockTexture,
+      unlockSpatial: state.unlockSpatial,
+      unlockProRaw: state.unlockProRaw,
+      removeLocation: state.removeLocation
+    });
+
+    const aaeContent = metadataEngine.createAppleAaeSidecar({
+      deviceProfile: state.selectedDevice,
+      photographicStyle: state.selectedStyle,
+      tone: state.toneBias,
+      color: state.colorBias,
+      intensity: state.intensity,
+      unlockPortrait: state.unlockPortrait,
+      portraitMode: parseInt(selectPortraitLighting.value, 10),
+      aperture: state.aperture
+    });
+
+    const chosenFormat = preferHeic ? 'heic' : (selectFormat ? selectFormat.value : 'heic');
+    const styleObj = metadataEngine.styles[state.selectedStyle] || metadataEngine.styles['amber'];
+
+    if (chosenFormat === 'heic' && window.location.protocol.startsWith('http')) {
+      try {
         const isHeicSrc = current.rawBuffer && (current.isHeic || (current.file && current.file.name.match(/\.(heic|heif)$/i)));
         let uploadBlob;
         let uploadContentType;
@@ -934,78 +912,142 @@ document.addEventListener('DOMContentLoaded', () => {
           const byteString = atob(result.dataUrl.split(',')[1]);
           const ab = new ArrayBuffer(byteString.length);
           const ia = new Uint8Array(ab);
-          for (let i = 0; i < byteString.length; i++) ia[i] = byteString.charCodeAt(i);
+          for (let i = 0; i < byteString.length; i++) {
+            ia[i] = byteString.charCodeAt(i);
+          }
           uploadBlob = new Blob([ab], { type: 'image/jpeg' });
           uploadContentType = 'image/jpeg';
         }
 
-        const styleObj = metadataEngine.styles[state.selectedStyle] || metadataEngine.styles['amber'];
+        const metaPayload = {
+          make: profile.make || 'Apple',
+          model: profile.model,
+          software: profile.software,
+          base_name: `${baseName}-${modelTag}`,
+          style_key: state.selectedStyle || 'amber',
+          style_name: styleObj ? styleObj.name : 'Amber',
+          style_index: styleObj ? styleObj.id : 4,
+          style_version: profile.makerNoteVersion || 27,
+          tone: Number((state.toneBias / 100).toFixed(2)),
+          color: Number((state.colorBias / 100).toFixed(2)),
+          intensity: Number(state.intensity.toFixed(2)),
+          portrait: state.unlockPortrait,
+          portrait_mode: parseInt(selectPortraitLighting.value, 10) || 1,
+          aperture: state.aperture || 2.8,
+          width: (currentImageElement && currentImageElement.naturalWidth) || 4032,
+          height: (currentImageElement && currentImageElement.naturalHeight) || 3024
+        };
 
-        if (window.location.protocol.startsWith('http')) {
-          const resp = await fetch('/api/export-package', {
-            method: 'POST',
-            headers: {
-              'Content-Type': uploadContentType,
-              'X-Photo-Meta': JSON.stringify({
-                make: profile.make || 'Apple',
-                model: profile.model,
-                software: profile.software,
-                base_name: `${baseName}-${modelTag}`,
-                style_key: state.selectedStyle || 'amber',
-                style_name: styleObj ? styleObj.name : 'Amber',
-                style_index: styleObj ? styleObj.id : 4,
-                style_version: profile.makerNoteVersion || 27,
-                tone: Number((state.toneBias / 100).toFixed(2)),
-                color: Number((state.colorBias / 100).toFixed(2)),
-                intensity: Number(state.intensity.toFixed(2)),
-                portrait: state.unlockPortrait,
-                portrait_mode: parseInt(selectPortraitLighting.value, 10),
-                aperture: state.aperture
-              })
-            },
-            body: jpgBlob
-          });
-
-          if (resp.ok) {
-            const zipBlob = await resp.blob();
-            downloadBlob(zipBlob, `${baseName}-${modelTag}-AirDrop-Package.zip`);
-            showToast(`Downloaded ${baseName}-${modelTag}-AirDrop-Package.zip (.heic + .AAE sidecar for Mac Photos)!`, '✓');
-            return;
-          }
-        }
-
-        // Fallback: build client-side ZIP with JSZip
-        const zip = new JSZip();
-        const aaeContent = metadataEngine.createAppleAaeSidecar({
-          deviceProfile: state.selectedDevice,
-          photographicStyle: state.selectedStyle,
-          tone: state.toneBias,
-          color: state.colorBias,
-          intensity: state.intensity,
-          unlockPortrait: state.unlockPortrait,
-          portraitMode: parseInt(selectPortraitLighting.value, 10),
-          aperture: state.aperture
+        const resp = await fetch('/api/export-heic', {
+          method: 'POST',
+          headers: {
+            'Content-Type': uploadContentType,
+            'X-Photo-Meta': JSON.stringify(metaPayload)
+          },
+          body: uploadBlob
         });
 
-        const base64Data = result.dataUrl.split(',')[1];
-        zip.file(`${baseName}-${modelTag}.jpg`, base64Data, { base64: true });
-        zip.file(`${baseName}-${modelTag}.AAE`, aaeContent);
-        const zipBlob = await zip.generateAsync({ type: 'blob' });
-        downloadBlob(zipBlob, `${baseName}-${modelTag}-AirDrop-Package.zip`);
-        showToast(`Downloaded AirDrop Package (.zip)! AirDrop both files to iPhone.`, '✓');
+        if (resp.ok) {
+          const heicBlob = await resp.blob();
+          return {
+            blob: heicBlob,
+            filename: `${baseName}-${modelTag}.heic`,
+            toastMessage: `Downloaded ${baseName}-${modelTag}.heic! AirDrop this single file to your iPhone to open directly in Photos.`,
+            toastIcon: '✓'
+          };
+        }
+        return {
+          dataUrl: result.dataUrl,
+          blob: await dataUrlToBlob(result.dataUrl),
+          filename: `${baseName}-${modelTag}.jpg`,
+          toastMessage: 'HEIC export server error — exported JPEG instead.',
+          toastIcon: '⚠️'
+        };
+      } catch (e) {
+        console.warn('HEIC export endpoint error, falling back to JPEG:', e);
+        return {
+          dataUrl: result.dataUrl,
+          blob: await dataUrlToBlob(result.dataUrl),
+          filename: `${baseName}-${modelTag}.jpg`,
+          toastMessage: 'HEIC export error — exported JPEG instead.',
+          toastIcon: '⚠️'
+        };
+      }
+    }
+
+    // JPEG / AAE Bundle Mode
+    return {
+      dataUrl: result.dataUrl,
+      blob: await dataUrlToBlob(result.dataUrl),
+      filename: `${baseName}-${modelTag}.jpg`,
+      aaeBlob: new Blob([aaeContent], { type: 'application/xml' }),
+      aaeFilename: `${baseName}-${modelTag}.AAE`,
+      toastMessage: `Downloaded ${baseName}-${modelTag}.jpg + .AAE sidecar for Mac Photos / iCloud!`,
+      toastIcon: '✓'
+    };
+  }
+
+  btnProcessAndDownload.addEventListener('click', async () => {
+    if (state.files.length === 0) {
+      showToast('Please upload a photo or video first!', '⚠️');
+      return;
+    }
+
+    btnProcessAndDownload.disabled = true;
+    btnProcessAndDownload.innerHTML = `<span>Processing & Injecting Metadata...</span>`;
+
+    try {
+      const exported = await exportActiveMediaBlob({ preferHeic: false });
+      const hasNativeBridge = Boolean(nativeEnv && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBridge);
+
+      if (hasNativeBridge) {
+        await deliverNativeFile(exported.blob, exported.filename, 'saveFile');
+        if (exported.aaeBlob && exported.aaeFilename) {
+          setTimeout(() => {
+            deliverNativeFile(exported.aaeBlob, exported.aaeFilename, 'saveFile').catch((err) => {
+              showToast('Sidecar save failed: ' + err.message, '⚠️');
+            });
+          }, 300);
+        }
+      } else {
+        if (exported.dataUrl) {
+          downloadDataUrl(exported.dataUrl, exported.filename);
+        } else {
+          downloadBlob(exported.blob, exported.filename);
+        }
+        if (exported.aaeBlob && exported.aaeFilename) {
+          setTimeout(() => downloadBlob(exported.aaeBlob, exported.aaeFilename), 300);
+        }
+        showToast(exported.toastMessage, exported.toastIcon);
+      }
+    } catch (err) {
+      console.error('Processing error:', err);
+      showToast('Error processing metadata: ' + err.message, '⚠️');
+    } finally {
+      btnProcessAndDownload.disabled = false;
+      btnProcessAndDownload.innerHTML = PRIMARY_EXPORT_BTN_HTML;
+    }
+  });
+
+  if (btnNativeAirDrop) {
+    btnNativeAirDrop.addEventListener('click', async () => {
+      if (state.files.length === 0) {
+        showToast('Please upload a photo or video first!', '⚠️');
+        return;
+      }
+
+      btnNativeAirDrop.disabled = true;
+      btnNativeAirDrop.innerHTML = `<span>Preparing for AirDrop...</span>`;
+
+      try {
+        const exported = await exportActiveMediaBlob({ preferHeic: true });
+        await deliverNativeFile(exported.blob, exported.filename, 'airDropFile');
       } catch (err) {
-        console.error('AirDrop Package error:', err);
-        showToast('Error building package: ' + err.message, '⚠️');
+        console.error('AirDrop processing error:', err);
+        showToast('AirDrop preparation failed: ' + err.message, '⚠️');
       } finally {
-        btnDownloadAirDropZip.disabled = false;
-        btnDownloadAirDropZip.innerHTML = `
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
-            <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
-            <line x1="12" y1="22.08" x2="12" y2="12"></line>
-          </svg>
-          AirDrop Package (.zip)
-        `;
+        btnNativeAirDrop.disabled = false;
+        btnNativeAirDrop.innerHTML = AIRDROP_BTN_HTML;
       }
     });
   }
@@ -1183,7 +1225,72 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  async function deliverNativeFile(blob, filename, action = 'saveFile') {
+    if (!nativeEnv || !window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.nativeBridge) {
+      throw new Error('Native macOS bridge unavailable');
+    }
+    const resp = await fetch('/api/native-stage', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-AuraLens-Token': nativeEnv.token,
+        'X-Filename': encodeURIComponent(filename)
+      },
+      body: blob
+    });
+    if (!resp.ok) {
+      throw new Error(`Native staging failed (${resp.status})`);
+    }
+    const staged = await resp.json();
+    window.webkit.messageHandlers.nativeBridge.postMessage({
+      action,
+      stagedId: staged.stagedId,
+      filename: staged.filename || filename
+    });
+  }
+
+  window.__onNativeActionResult = (res) => {
+    if (!res) return;
+    if (res.status === 'ok') {
+      if (res.action === 'airDropFile') {
+        showToast(`Opened AirDrop for ${res.filename}. Select your iPhone to transfer!`, '✓');
+      } else {
+        showToast(`Saved ${res.filename}!`, '✓');
+      }
+    } else if (res.status === 'cancelled') {
+      showToast('Action cancelled.', 'ℹ️');
+    } else {
+      showToast(res.error || 'Native export action failed.', '⚠️');
+    }
+  };
+
+  window.__openNativeFiles = async (descriptors) => {
+    if (!nativeEnv || !Array.isArray(descriptors) || descriptors.length === 0) return;
+    const loadedFiles = [];
+    for (const item of descriptors) {
+      try {
+        const resp = await fetch(`/api/native-open?id=${encodeURIComponent(item.id)}`, {
+          headers: { 'X-AuraLens-Token': nativeEnv.token }
+        });
+        if (!resp.ok) continue;
+        const blob = await resp.blob();
+        loadedFiles.push(new File([blob], item.name, { type: item.type || blob.type || 'application/octet-stream' }));
+      } catch (err) {
+        console.warn('Failed to open native file:', item, err);
+      }
+    }
+    if (loadedFiles.length > 0) {
+      await handleFiles(loadedFiles);
+    }
+  };
+
   function downloadDataUrl(dataUrl, filename) {
+    if (nativeEnv && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBridge) {
+      dataUrlToBlob(dataUrl)
+        .then((blob) => deliverNativeFile(blob, filename, 'saveFile'))
+        .catch((err) => showToast('Save failed: ' + err.message, '⚠️'));
+      return;
+    }
     const a = document.createElement('a');
     a.href = dataUrl;
     a.download = filename;
@@ -1193,6 +1300,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function downloadBlob(blob, filename) {
+    if (nativeEnv && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBridge) {
+      deliverNativeFile(blob, filename, 'saveFile')
+        .catch((err) => showToast('Save failed: ' + err.message, '⚠️'));
+      return;
+    }
     const url = URL.createObjectURL(blob);
     downloadDataUrl(url, filename);
     setTimeout(() => URL.revokeObjectURL(url), 5000);
@@ -1309,20 +1421,22 @@ document.addEventListener('DOMContentLoaded', () => {
      Virtual Camera (Live Viewfinder & Shutter)
      ========================================================================== */
 
-  btnOpenVirtualCamera.addEventListener('click', async () => {
-    try {
-      cameraModal.classList.add('active');
-      state.cameraStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } },
-        audio: false
-      });
-      cameraVideo.srcObject = state.cameraStream;
-    } catch (err) {
-      console.warn('Camera access denied or unavailable:', err);
-      showToast('Could not open camera: ' + err.message, '⚠️');
-      cameraModal.classList.remove('active');
-    }
-  });
+  if (btnOpenVirtualCamera) {
+    btnOpenVirtualCamera.addEventListener('click', async () => {
+      try {
+        cameraModal.classList.add('active');
+        state.cameraStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } },
+          audio: false
+        });
+        cameraVideo.srcObject = state.cameraStream;
+      } catch (err) {
+        console.warn('Camera access denied or unavailable:', err);
+        showToast('Could not open camera: ' + err.message, '⚠️');
+        cameraModal.classList.remove('active');
+      }
+    });
+  }
 
   function stopCamera() {
     if (state.cameraStream) {
@@ -1387,9 +1501,9 @@ document.addEventListener('DOMContentLoaded', () => {
      Guide & Legal Modals
      ========================================================================== */
 
-  btnOpenGuide.addEventListener('click', () => guideModal.classList.add('active'));
-  btnCloseGuide.addEventListener('click', () => guideModal.classList.remove('active'));
-  btnDismissGuide.addEventListener('click', () => guideModal.classList.remove('active'));
+  if (btnOpenGuide) btnOpenGuide.addEventListener('click', () => guideModal.classList.add('active'));
+  if (btnCloseGuide) btnCloseGuide.addEventListener('click', () => guideModal.classList.remove('active'));
+  if (btnDismissGuide) btnDismissGuide.addEventListener('click', () => guideModal.classList.remove('active'));
 
   if (btnOpenLegal) btnOpenLegal.addEventListener('click', () => legalModal.classList.add('active'));
   if (btnCloseLegal) btnCloseLegal.addEventListener('click', () => legalModal.classList.remove('active'));

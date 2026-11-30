@@ -20,12 +20,20 @@ import plistlib
 import zipfile
 import io
 import shutil
+import argparse
+import uuid
+import hmac
+import urllib.parse
 from pathlib import Path
 import style_porter
 import video_spatial_engine
 
 PORT = 8000
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+BIND_HOST = '127.0.0.1'
+NATIVE_TOKEN = None
+STAGING_DIR = None
+OPEN_MAP = {}
 
 # ---------------------------------------------------------------------------
 # Apple Photographic Styles Registry & MakerNote + EXIF injection into HEIC
@@ -652,18 +660,141 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Enable CORS and disable aggressive caching for local development
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Photo-Meta')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Photo-Meta, X-AuraLens-Token, X-Filename')
+        self.send_header('Access-Control-Expose-Headers', 'X-Filename, Content-Disposition')
         self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Referrer-Policy', 'strict-origin-when-cross-origin')
         super().end_headers()
 
+    def _check_native_auth(self):
+        if not NATIVE_TOKEN:
+            return False
+        token = self.headers.get('X-AuraLens-Token', '')
+        return bool(token) and hmac.compare_digest(token, NATIVE_TOKEN)
+
     def do_OPTIONS(self):
         self.send_response(200)
         self.end_headers()
 
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == '/api/health':
+            body = json.dumps({'status': 'ok', 'native': NATIVE_TOKEN is not None}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == '/api/native-open':
+            if not self._check_native_auth():
+                self.send_error(403, "Forbidden")
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            file_id = (qs.get('id') or [''])[0]
+            file_path = OPEN_MAP.pop(file_id, None)
+            if not file_path or not os.path.isfile(file_path):
+                self.send_error(404, "File not found")
+                return
+            try:
+                file_size = os.path.getsize(file_path)
+                content_type = self.guess_type(file_path) or 'application/octet-stream'
+                encoded_name = urllib.parse.quote(os.path.basename(file_path))
+                self.send_response(200)
+                self.send_header('Content-Type', content_type)
+                self.send_header('X-Filename', encoded_name)
+                self.send_header('Content-Length', str(file_size))
+                self.end_headers()
+                with open(file_path, 'rb') as f:
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except Exception as e:
+                self.send_error(500, f"Server error: {str(e)}")
+            return
+
+        super().do_GET()
+
     def do_POST(self):
+        if self.path == '/api/native-stage':
+            if not self._check_native_auth() or not STAGING_DIR or not os.path.isdir(STAGING_DIR):
+                self.send_error(403, "Forbidden")
+                return
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+                if content_length <= 0:
+                    self.send_error(400, "Empty payload")
+                    return
+                staged_id = f"{uuid.uuid4().hex}.bin"
+                staged_path = os.path.join(STAGING_DIR, staged_id)
+                remaining = content_length
+                written = 0
+                with open(staged_path, 'wb') as f:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        written += len(chunk)
+                        remaining -= len(chunk)
+                if written != content_length:
+                    try:
+                        os.remove(staged_path)
+                    except OSError:
+                        pass
+                    self.send_error(400, "Incomplete upload")
+                    return
+
+                raw_name = self.headers.get('X-Filename', '')
+                decoded_name = urllib.parse.unquote(raw_name).strip()
+                filename = os.path.basename(decoded_name) or 'AuraLens-Export.bin'
+                resp_body = json.dumps({
+                    'stagedId': staged_id,
+                    'filename': filename,
+                    'size': written
+                }).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(resp_body)))
+                self.end_headers()
+                self.wfile.write(resp_body)
+            except Exception as e:
+                self.send_error(500, f"Server error: {str(e)}")
+            return
+
+        if self.path == '/api/native-register-open':
+            if not self._check_native_auth():
+                self.send_error(403, "Forbidden")
+                return
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+                payload = json.loads(self.rfile.read(content_length)) if content_length > 0 else {}
+                paths = payload.get('paths') or []
+                results = []
+                for p in paths:
+                    if isinstance(p, str) and os.path.isfile(p):
+                        uid = uuid.uuid4().hex
+                        OPEN_MAP[uid] = p
+                        results.append({
+                            'id': uid,
+                            'name': os.path.basename(p),
+                            'type': self.guess_type(p) or 'application/octet-stream'
+                        })
+                resp_body = json.dumps({'files': results}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(resp_body)))
+                self.end_headers()
+                self.wfile.write(resp_body)
+            except Exception as e:
+                self.send_error(500, f"Server error: {str(e)}")
+            return
+
         sips_bin = shutil.which('sips') or ('/usr/bin/sips' if os.path.exists('/usr/bin/sips') else None)
         ffmpeg_bin = shutil.which('ffmpeg')
         heif_convert_bin = shutil.which('heif-convert')
@@ -1037,24 +1168,57 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return 'application/xml'
         return super().guess_type(path)
 
+class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _start_server(host, port, no_browser):
+    with ReusableThreadingHTTPServer((host, port), Handler) as httpd:
+        url = f"http://{host}:{port}"
+        print("=" * 65)
+        print("  📸 AuraLens Studio - Local Server Running")
+        print(f"  🌐 URL: {url}")
+        print(f"  📂 Serving from: {DIRECTORY}")
+        print("  ⚡ Acceleration: " + ("macOS sips (Active)" if os.path.exists('/usr/bin/sips') else "Open-Source (ffmpeg/libheif)"))
+        print("  🔒 Private by Design: Zero Retention (In-Memory Processing Only)")
+        print("=" * 65)
+        print("Press Ctrl+C to stop the server.\n")
+        sys.stdout.flush()
+        if not no_browser:
+            webbrowser.open(url)
+        httpd.serve_forever()
+
+
 def run():
-    global PORT
-    for attempt in range(10):
+    global PORT, BIND_HOST, NATIVE_TOKEN, STAGING_DIR
+    parser = argparse.ArgumentParser(description='AuraLens Studio Server')
+    parser.add_argument('--host', default='127.0.0.1', help='Host to bind (default: 127.0.0.1)')
+    parser.add_argument('--port', type=int, default=None, help='Exact port to bind')
+    parser.add_argument('--no-browser', action='store_true', help='Do not open system browser')
+    parser.add_argument('--native-token', default=None, help='Auth token for native macOS bridge')
+    parser.add_argument('--staging-dir', default=None, help='Staging directory for native file transfers')
+    args, _ = parser.parse_known_args()
+
+    BIND_HOST = args.host
+    NATIVE_TOKEN = args.native_token
+    if args.staging_dir:
+        os.makedirs(args.staging_dir, exist_ok=True)
+        STAGING_DIR = args.staging_dir
+
+    if args.port is not None:
+        PORT = args.port
+        _start_server(BIND_HOST, PORT, args.no_browser)
+        return
+
+    PORT = int(os.environ.get('PORT', PORT))
+    for _ in range(10):
         try:
-            with socketserver.TCPServer(("", PORT), Handler) as httpd:
-                url = f"http://localhost:{PORT}"
-                print("=" * 65)
-                print("  📸 AuraLens Studio - Local Server Running")
-                print(f"  🌐 URL: {url}")
-                print(f"  📂 Serving from: {DIRECTORY}")
-                print("  ⚡ Acceleration: " + ("macOS sips (Active)" if os.path.exists('/usr/bin/sips') else "Open-Source (ffmpeg/libheif)"))
-                print("  🔒 Private by Design: Zero Retention (In-Memory Processing Only)")
-                print("=" * 65)
-                print("Press Ctrl+C to stop the server.\n")
-                webbrowser.open(url)
-                httpd.serve_forever()
+            _start_server(BIND_HOST, PORT, args.no_browser)
+            return
         except OSError:
             PORT += 1
+    raise RuntimeError(f"Could not find an available port near {PORT}")
 
 if __name__ == '__main__':
     try:
