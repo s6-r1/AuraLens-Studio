@@ -33,7 +33,7 @@ An independent media interoperability studio designed to synthesize Apple-compat
 
 > ### ⚖️ Legal Notice & Non-Affiliation Disclaimer
 >
-> - **Independent Project:** AuraLens Studio is an independent, community-developed open-source software project. It is **not affiliated with, endorsed by, sponsored by, or associated with Apple Inc., Kevin Shah, or any related entities.**
+> - **Independent Project:** AuraLens Studio is an independent, community-developed open-source software project. It is **not affiliated with, endorsed by, sponsored by, or associated with Apple Inc. or any related entities.**
 > - **Trademark Notices:** *Apple*, *iPhone*, *Apple Photos*, *AirDrop*, *Photographic Styles*, *Photonic Engine*, *ProRAW*, and *ProRes* are registered trademarks of Apple Inc. in the United States and other jurisdictions. All product names, logos, and brands referenced herein are the property of their respective holders and are used strictly under **nominative fair use** to describe technical format compatibility and interoperability.
 > - **Disclaimer of Warranty & Limitation of Liability:** THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF THIS SOFTWARE. **ALWAYS MAINTAIN BACKUP COPIES OF ORIGINAL MEDIA FILES.**
 > - **Zero-Retention Privacy Guarantee:** AuraLens Studio processes media locally in volatile memory / temporary files scrubbed immediately after export. No user photographs, videos, or personal data are stored, logged, or transmitted to external servers.
