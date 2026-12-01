@@ -64,6 +64,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const valIntensity = document.getElementById('valIntensity');
   const chkRenderStyle = document.getElementById('chkRenderStyle');
 
+  const optionsDropdown = document.getElementById('optionsDropdown');
+  const optionsSummaryBadge = document.getElementById('optionsSummaryBadge');
+  const advancedSummaryBadge = document.getElementById('advancedSummaryBadge');
   const chkUnlockPortrait = document.getElementById('chkUnlockPortrait');
   const portraitOptionsGroup = document.getElementById('portraitOptionsGroup');
   const sliderAperture = document.getElementById('sliderAperture');
@@ -177,6 +180,7 @@ document.addEventListener('DOMContentLoaded', () => {
         state.colorBias = style.color;
         styleNameBadge.textContent = style.name;
         updatePuckPositionFromValues(style.tone, style.color);
+        updateOptionsSummaryBadge();
         updatePhotoPreview();
       });
 
@@ -247,9 +251,56 @@ document.addEventListener('DOMContentLoaded', () => {
     updatePhotoPreview();
   });
 
+  const LIGHTING_SHORT_LABELS = ['Natural', 'Studio', 'Contour', 'Stage', 'Stage Mono', 'High-Key'];
+  const AUDIO_MODE_LABELS = {
+    'standard': 'Standard',
+    'in-frame': 'In-Frame',
+    'studio': 'Studio',
+    'cinematic': 'Cinematic'
+  };
+
+  function updateAdvancedSummaryBadge() {
+    if (!advancedSummaryBadge) return;
+    const parts = [];
+    if (state.unlockPortrait) {
+      const lightingIdx = parseInt(selectPortraitLighting.value, 10);
+      const lightingName = LIGHTING_SHORT_LABELS[lightingIdx] || 'Studio';
+      parts.push(`f/${state.aperture.toFixed(1)}`);
+      parts.push(lightingName);
+    }
+    if (state.unlockTexture) parts.push('Texture');
+    if (state.unlockProRaw) parts.push('ProRAW');
+    if (state.unlockSpatial) parts.push('Spatial');
+    if (state.removeLocation) parts.push('No GPS');
+    advancedSummaryBadge.textContent = parts.length > 0 ? parts.join(' • ') : 'Standard';
+  }
+
+  function updateOptionsSummaryBadge() {
+    if (!optionsSummaryBadge) return;
+    const profile = DEVICE_PROFILES[state.selectedDevice] || {};
+    const modelName = profile.model || 'iPhone 18 Pro';
+    const current = state.files[state.activeIndex];
+    const isVideoMode = state.activeMode === 'video' || Boolean(current && current.isVideo);
+
+    if (isVideoMode) {
+      const audioLabel = AUDIO_MODE_LABELS[state.activeAudioMode] || 'In-Frame';
+      optionsSummaryBadge.textContent = `${modelName} • ${audioLabel} • Spatial Audio`;
+      return;
+    }
+
+    const style = PHOTOGRAPHIC_STYLES[state.selectedStyle] || { name: 'Amber' };
+    const formatLabel = (selectFormat && selectFormat.value === 'jpeg') ? 'JPEG' : 'HEIC';
+    optionsSummaryBadge.textContent = `${modelName} • ${style.name} • ${formatLabel}`;
+  }
+
   sliderAperture.addEventListener('input', (e) => {
     valAperture.textContent = `f/${parseFloat(e.target.value).toFixed(1)}`;
     state.aperture = parseFloat(e.target.value);
+    updateAdvancedSummaryBadge();
+  });
+
+  selectPortraitLighting.addEventListener('change', () => {
+    updateAdvancedSummaryBadge();
   });
 
   chkRenderStyle.addEventListener('change', (e) => {
@@ -260,22 +311,27 @@ document.addEventListener('DOMContentLoaded', () => {
   chkUnlockPortrait.addEventListener('change', (e) => {
     state.unlockPortrait = e.target.checked;
     portraitOptionsGroup.style.display = e.target.checked ? '' : 'none';
+    updateAdvancedSummaryBadge();
   });
 
   chkUnlockTexture.addEventListener('change', (e) => {
     state.unlockTexture = e.target.checked;
+    updateAdvancedSummaryBadge();
   });
 
   chkUnlockProRaw.addEventListener('change', (e) => {
     state.unlockProRaw = e.target.checked;
+    updateAdvancedSummaryBadge();
   });
 
   chkUnlockSpatial.addEventListener('change', (e) => {
     state.unlockSpatial = e.target.checked;
+    updateAdvancedSummaryBadge();
   });
 
   chkRemoveLocation.addEventListener('change', (e) => {
     state.removeLocation = e.target.checked;
+    updateAdvancedSummaryBadge();
   });
 
   selectDevice.addEventListener('change', (e) => {
@@ -288,6 +344,7 @@ document.addEventListener('DOMContentLoaded', () => {
       </svg>
       Shot on ${profile.model}
     `;
+    updateOptionsSummaryBadge();
     updateMetadataLab();
   });
 
@@ -299,6 +356,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const mode = card.dataset.audiomode;
       state.activeAudioMode = mode;
       audioEngine.setMode(mode, state.audioIntensity);
+      updateOptionsSummaryBadge();
       showToast(`Audio Mix switched to ${mode.toUpperCase()}`);
     });
   });
@@ -323,6 +381,9 @@ document.addEventListener('DOMContentLoaded', () => {
     metadataLab.style.display = mode === 'metadata' ? 'block' : 'none';
 
     if (mode === 'metadata') {
+      if (optionsDropdown) {
+        optionsDropdown.open = true;
+      }
       updateMetadataLab();
     }
     if (btnToggleMetadata) {
@@ -332,15 +393,18 @@ document.addEventListener('DOMContentLoaded', () => {
       if (mode === 'metadata') {
         inspectorModeTitle.textContent = 'Metadata Inspector';
       } else if (mode === 'video') {
-        inspectorModeTitle.textContent = 'Video Audio Mix';
+        inspectorModeTitle.textContent = 'Video Options';
       } else {
         inspectorModeTitle.textContent = 'Photo Options';
       }
     }
+    updateOptionsSummaryBadge();
   }
 
   if (btnToggleMetadata) {
-    btnToggleMetadata.addEventListener('click', () => {
+    btnToggleMetadata.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       const current = state.files[state.activeIndex];
       const baseMode = current && current.isVideo ? 'video' : 'photo';
       setModeActive(state.activeMode === 'metadata' ? baseMode : 'metadata');
@@ -678,6 +742,10 @@ document.addEventListener('DOMContentLoaded', () => {
     mediaStageArea.classList.add('active');
     renderBatchList();
 
+    if (optionsDropdown) {
+      optionsDropdown.open = false;
+    }
+
     if (fileObj.isVideo) {
       // Switch UI to Video options
       if (outputFormatCol) outputFormatCol.style.display = 'none';
@@ -782,6 +850,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (valFormat) {
         valFormat.textContent = e.target.value === 'heic' ? 'High Efficiency HEIC' : 'Standard JPEG';
       }
+      updateOptionsSummaryBadge();
     });
   }
 
@@ -1513,7 +1582,9 @@ document.addEventListener('DOMContentLoaded', () => {
     legalModal.classList.add('active');
   });
 
-  // Initialize Styles Grid & Default Puck Position
+  // Initialize Styles Grid, Summary Badges & Default Puck Position
   initStylesGrid();
   updatePuckPositionFromValues(20, 40);
+  updateOptionsSummaryBadge();
+  updateAdvancedSummaryBadge();
 });

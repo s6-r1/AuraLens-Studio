@@ -128,11 +128,20 @@
 
       <!-- Right Panel: Controls & Customization -->
       <aside class="panel controls-panel">
-        <div class="panel-header">
-          <span id="inspectorModeTitle" class="panel-title">Photo Options</span>
-          <button id="btnToggleMetadata" class="btn-pill btn-compact" title="Inspect EXIF & QuickTime atoms">Metadata</button>
-        </div>
-        <div class="controls-scroll-body">
+        <details id="optionsDropdown" class="photo-options-dropdown">
+          <summary class="panel-header photo-options-summary">
+            <span class="photo-options-summary-left">
+              <span id="inspectorModeTitle" class="panel-title">Photo Options</span>
+              <span id="optionsSummaryBadge" class="feature-tag">iPhone 18 Pro &bull; Amber &bull; HEIC</span>
+            </span>
+            <span class="photo-options-summary-right">
+              <button id="btnToggleMetadata" type="button" class="btn-pill btn-compact" title="Inspect EXIF &amp; QuickTime atoms">Metadata</button>
+              <svg class="collapsible-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </span>
+          </summary>
+          <div class="controls-scroll-body">
           <!-- Section 1: Device Preset & Output Format -->
           <div class="control-section">
             <div class="two-col-row">
@@ -237,96 +246,104 @@
               </div>
             </div>
 
-            <!-- Portrait & Optics Unlock -->
-            <div class="control-section">
-              <div class="section-label-group">
+            <!-- Portrait & Optics Unlock (Collapsed by Default) -->
+            <details id="advancedOptionsDetails" class="control-section collapsible-section">
+              <summary class="collapsible-summary">
                 <span class="section-label">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
                     <circle cx="12" cy="7" r="4"></circle>
                   </svg>
-                  Portrait &amp; Metadata Options
+                  Portrait &amp; Metadata
                 </span>
+                <span style="display:flex; align-items:center; gap:6px;">
+                  <span id="advancedSummaryBadge" class="feature-tag">f/2.8 &bull; Studio &bull; Texture</span>
+                  <svg class="collapsible-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </span>
+              </summary>
+
+              <div class="collapsible-body">
+                <div class="compact-toggle-grid">
+                  <div class="toggle-row" title="Enables native depth slider & portrait lighting in Photos">
+                    <div class="toggle-info">
+                      <span class="toggle-title">Portrait (f-stop)</span>
+                      <span class="toggle-desc">Enables depth slider</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkUnlockPortrait" checked>
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="toggle-row" title="Injects Deep Fusion & Texture metadata">
+                    <div class="toggle-info">
+                      <span class="toggle-title">Texture &amp; Grain</span>
+                      <span class="toggle-desc">Deep Fusion detail</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkUnlockTexture" checked>
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="toggle-row" title="Unlocks 12-bit linear HDR headroom display">
+                    <div class="toggle-info">
+                      <span class="toggle-title">ProRAW Curve</span>
+                      <span class="toggle-desc">HDR tone headroom</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkUnlockProRaw">
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="toggle-row" title="Flags photo for Spatial viewing on Apple Vision Pro">
+                    <div class="toggle-info">
+                      <span class="toggle-title">Spatial 3D Tag</span>
+                      <span class="toggle-desc">Vision Pro flag</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkUnlockSpatial">
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="toggle-row" title="Strips GPS coordinates from final file">
+                    <div class="toggle-info">
+                      <span class="toggle-title">Strip Location</span>
+                      <span class="toggle-desc">Remove GPS tags</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="chkRemoveLocation">
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div id="portraitOptionsGroup" class="two-col-row" style="margin-top:6px;">
+                  <div class="slider-group" style="margin-bottom:0;">
+                    <div class="slider-label">
+                      <span>Aperture</span>
+                      <span id="valAperture">f/2.8</span>
+                    </div>
+                    <input type="range" id="sliderAperture" class="slider-input" min="1.4" max="16" step="0.2" value="2.8">
+                  </div>
+
+                  <div>
+                    <select id="selectPortraitLighting" class="select-styled select-compact" title="Portrait Lighting Mode">
+                      <option value="1" selected>Studio Light</option>
+                      <option value="0">Natural Light</option>
+                      <option value="2">Contour Light</option>
+                      <option value="3">Stage Light</option>
+                      <option value="4">Stage Light Mono</option>
+                      <option value="5">High-Key Mono</option>
+                    </select>
+                  </div>
+                </div>
               </div>
-
-              <div class="compact-toggle-grid">
-                <div class="toggle-row" title="Enables native depth slider & portrait lighting in Photos">
-                  <div class="toggle-info">
-                    <span class="toggle-title">Portrait (f-stop)</span>
-                    <span class="toggle-desc">Enables depth slider</span>
-                  </div>
-                  <label class="switch">
-                    <input type="checkbox" id="chkUnlockPortrait" checked>
-                    <span class="switch-slider"></span>
-                  </label>
-                </div>
-
-                <div class="toggle-row" title="Injects Deep Fusion & Texture metadata">
-                  <div class="toggle-info">
-                    <span class="toggle-title">Texture &amp; Grain</span>
-                    <span class="toggle-desc">Deep Fusion detail</span>
-                  </div>
-                  <label class="switch">
-                    <input type="checkbox" id="chkUnlockTexture" checked>
-                    <span class="switch-slider"></span>
-                  </label>
-                </div>
-
-                <div class="toggle-row" title="Unlocks 12-bit linear HDR headroom display">
-                  <div class="toggle-info">
-                    <span class="toggle-title">ProRAW Curve</span>
-                    <span class="toggle-desc">HDR tone headroom</span>
-                  </div>
-                  <label class="switch">
-                    <input type="checkbox" id="chkUnlockProRaw">
-                    <span class="switch-slider"></span>
-                  </label>
-                </div>
-
-                <div class="toggle-row" title="Flags photo for Spatial viewing on Apple Vision Pro">
-                  <div class="toggle-info">
-                    <span class="toggle-title">Spatial 3D Tag</span>
-                    <span class="toggle-desc">Vision Pro flag</span>
-                  </div>
-                  <label class="switch">
-                    <input type="checkbox" id="chkUnlockSpatial">
-                    <span class="switch-slider"></span>
-                  </label>
-                </div>
-
-                <div class="toggle-row" title="Strips GPS coordinates from final file">
-                  <div class="toggle-info">
-                    <span class="toggle-title">Strip Location</span>
-                    <span class="toggle-desc">Remove GPS tags</span>
-                  </div>
-                  <label class="switch">
-                    <input type="checkbox" id="chkRemoveLocation">
-                    <span class="switch-slider"></span>
-                  </label>
-                </div>
-              </div>
-
-              <div id="portraitOptionsGroup" class="two-col-row" style="margin-top:6px;">
-                <div class="slider-group" style="margin-bottom:0;">
-                  <div class="slider-label">
-                    <span>Aperture</span>
-                    <span id="valAperture">f/2.8</span>
-                  </div>
-                  <input type="range" id="sliderAperture" class="slider-input" min="1.4" max="16" step="0.2" value="2.8">
-                </div>
-
-                <div>
-                  <select id="selectPortraitLighting" class="select-styled select-compact" title="Portrait Lighting Mode">
-                    <option value="1" selected>Studio Light</option>
-                    <option value="0">Natural Light</option>
-                    <option value="2">Contour Light</option>
-                    <option value="3">Stage Light</option>
-                    <option value="4">Stage Light Mono</option>
-                    <option value="5">High-Key Mono</option>
-                  </select>
-                </div>
-              </div>
-            </div>
+            </details>
           </div>
 
           <!-- Section 3: Video Studio Controls (Audio Mix) -->
@@ -423,6 +440,7 @@
             </div>
           </div>
         </div>
+        </details>
 
         <!-- Action Bar -->
         <div class="action-bar">
