@@ -5,7 +5,7 @@ import Security
 import UniformTypeIdentifiers
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var loadingOverlay: NSView!
@@ -21,6 +21,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var pageLoaded = false
     private var pendingOpenURLs: [URL] = []
 
+    private let toolbarIdentifier = NSToolbar.Identifier("AuraLensMainToolbar")
+    private let addMediaToolbarID = NSToolbarItem.Identifier("addMedia")
+    private let metadataToolbarID = NSToolbarItem.Identifier("metadata")
+    private let guideToolbarID = NSToolbarItem.Identifier("guide")
+
     // MARK: - App Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -35,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         setupMainMenu()
         setupWindowAndWebView()
+        observeAccessibilityDisplayChanges()
         startBackendAndLoad()
     }
 
@@ -90,6 +96,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let openItem = fileMenu.addItem(withTitle: "Open Media...", action: #selector(openMediaFromMenu(_:)), keyEquivalent: "o")
         openItem.target = self
         fileMenu.addItem(NSMenuItem.separator())
+        let exportItem = fileMenu.addItem(withTitle: "Export File...", action: #selector(exportMediaFromMenu(_:)), keyEquivalent: "e")
+        exportItem.target = self
+        let airdropItem = fileMenu.addItem(withTitle: "Share via AirDrop...", action: #selector(airdropMediaFromMenu(_:)), keyEquivalent: "A")
+        airdropItem.keyEquivalentModifierMask = [.command, .shift]
+        airdropItem.target = self
+        fileMenu.addItem(NSMenuItem.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
         // Edit Menu
@@ -111,6 +123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         mainMenu.addItem(viewItem)
         let viewMenu = NSMenu(title: "View")
         viewItem.submenu = viewMenu
+        let metadataItem = viewMenu.addItem(withTitle: "Toggle Metadata Inspector", action: #selector(toggleMetadataFromToolbar(_:)), keyEquivalent: "i")
+        metadataItem.target = self
+        viewMenu.addItem(NSMenuItem.separator())
         let reloadItem = viewMenu.addItem(withTitle: "Reload", action: #selector(reloadWebView(_:)), keyEquivalent: "r")
         reloadItem.target = self
         viewMenu.addItem(NSMenuItem.separator())
@@ -134,8 +149,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         winMenu.addItem(NSMenuItem.separator())
         winMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
 
+        // Help Menu
+        let helpItem = NSMenuItem()
+        mainMenu.addItem(helpItem)
+        let helpMenu = NSMenu(title: "Help")
+        helpItem.submenu = helpMenu
+        let guideHelpItem = helpMenu.addItem(withTitle: "iOS Photos Transfer Guide", action: #selector(openGuideFromToolbar(_:)), keyEquivalent: "?")
+        guideHelpItem.target = self
+        let legalHelpItem = helpMenu.addItem(withTitle: "Legal Notice & Privacy", action: #selector(openLegalFromMenu(_:)), keyEquivalent: "")
+        legalHelpItem.target = self
+
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = winMenu
+        NSApp.helpMenu = helpMenu
     }
 
     // MARK: - Window & WKWebView
@@ -151,21 +177,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.title = "AuraLens Studio"
         window.titleVisibility = .visible
         window.titlebarAppearsTransparent = true
-        window.appearance = NSAppearance(named: .darkAqua)
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.minSize = NSSize(width: 1080, height: 740)
+        window.minSize = NSSize(width: 920, height: 660)
         window.isReleasedWhenClosed = false
         window.center()
         window.setFrameAutosaveName("AuraLensStudioMainWindow")
 
+        let toolbar = NSToolbar(identifier: toolbarIdentifier)
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        toolbar.displayMode = .iconOnly
+        window.toolbarStyle = .unified
+        window.toolbar = toolbar
+
         let contentController = WKUserContentController()
         contentController.add(self, name: "nativeBridge")
 
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? "true" : "false"
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? "true" : "false"
         let bridgeScriptSource = """
         window.__AURALENS_NATIVE__ = {
           token: "\(nativeToken)",
-          platform: "macos"
+          platform: "macos",
+          reduceTransparency: \(reduceTransparency),
+          increaseContrast: \(increaseContrast)
         };
         """
         let userScript = WKUserScript(
@@ -203,8 +240,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         spinner.startAnimation(nil)
 
         let statusLabel = NSTextField(labelWithString: "Starting AuraLens Studio...")
-        statusLabel.font = NSFont.systemFont(ofSize: 15, weight: .medium)
-        statusLabel.textColor = NSColor(white: 0.94, alpha: 1.0)
+        statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        statusLabel.textColor = .labelColor
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let innerContent = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 112))
@@ -381,7 +418,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         NSApp.terminate(nil)
     }
 
+    // MARK: - NSToolbarDelegate
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [addMediaToolbarID, .flexibleSpace, metadataToolbarID, guideToolbarID]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [addMediaToolbarID, metadataToolbarID, guideToolbarID, .flexibleSpace, .space]
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.isBordered = true
+        item.target = self
+
+        switch itemIdentifier {
+        case addMediaToolbarID:
+            item.label = "Add Media"
+            item.paletteLabel = "Add Media"
+            item.toolTip = "Open photos or videos (⌘O)"
+            item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Media")
+            item.action = #selector(openMediaFromMenu(_:))
+        case metadataToolbarID:
+            item.label = "Metadata"
+            item.paletteLabel = "Metadata Inspector"
+            item.toolTip = "Inspect EXIF and QuickTime tags (⌘I)"
+            item.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: "Metadata Inspector")
+            item.action = #selector(toggleMetadataFromToolbar(_:))
+        case guideToolbarID:
+            item.label = "Transfer Guide"
+            item.paletteLabel = "iOS Photos Transfer Guide"
+            item.toolTip = "How to access unlocked features in Apple Photos"
+            item.image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: "Transfer Guide")
+            item.action = #selector(openGuideFromToolbar(_:))
+        default:
+            return nil
+        }
+
+        return item
+    }
+
+    // MARK: - Accessibility Display Bridge
+
+    private func observeAccessibilityDisplayChanges() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleAccessibilityDisplayChange(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleAccessibilityDisplayChange(_ notification: Notification) {
+        syncAccessibilityDisplayOptions()
+    }
+
+    private func syncAccessibilityDisplayOptions() {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript(
+                "window.__syncNativeAccessibility && window.__syncNativeAccessibility(\(reduceTransparency ? "true" : "false"), \(increaseContrast ? "true" : "false"));",
+                completionHandler: nil
+            )
+        }
+    }
+
     // MARK: - Menu Actions
+
+    private func dispatchToolbarAction(_ action: String) {
+        webView.evaluateJavaScript("window.__nativeToolbarAction && window.__nativeToolbarAction(\"\(action)\");", completionHandler: nil)
+    }
 
     @objc private func openMediaFromMenu(_ sender: Any?) {
         let panel = NSOpenPanel()
@@ -393,6 +505,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard response == .OK else { return }
             self?.openMediaURLs(panel.urls)
         }
+    }
+
+    @objc private func exportMediaFromMenu(_ sender: Any?) {
+        dispatchToolbarAction("export")
+    }
+
+    @objc private func airdropMediaFromMenu(_ sender: Any?) {
+        dispatchToolbarAction("airdrop")
+    }
+
+    @objc private func toggleMetadataFromToolbar(_ sender: Any?) {
+        dispatchToolbarAction("toggleMetadata")
+    }
+
+    @objc private func openGuideFromToolbar(_ sender: Any?) {
+        dispatchToolbarAction("openGuide")
+    }
+
+    @objc private func openLegalFromMenu(_ sender: Any?) {
+        dispatchToolbarAction("openLegal")
     }
 
     @objc private func reloadWebView(_ sender: Any?) {
@@ -451,6 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pageLoaded = true
+        syncAccessibilityDisplayOptions()
         if loadingOverlay.superview != nil {
             spinner.stopAnimation(nil)
             loadingOverlay.removeFromSuperview()
