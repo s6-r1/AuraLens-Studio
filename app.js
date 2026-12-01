@@ -14,9 +14,9 @@ document.addEventListener('DOMContentLoaded', () => {
     files: [], // Array of { id, file, type, name, origDataUrl, buffer, processedBlob, processedDataUrl }
     activeIndex: 0,
     selectedDevice: 'iphone-18-pro',
-    selectedStyle: 'amber',
-    toneBias: 20,
-    colorBias: 40,
+    selectedStyle: 'standard',
+    toneBias: 0,
+    colorBias: 0,
     intensity: 1.0,
     renderStyle: true,
     unlockPortrait: true,
@@ -318,7 +318,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    const style = PHOTOGRAPHIC_STYLES[state.selectedStyle] || { name: 'Amber' };
+    const style = PHOTOGRAPHIC_STYLES[state.selectedStyle] || { name: 'Standard' };
     const formatLabel = (selectFormat && selectFormat.value === 'jpeg') ? 'JPEG' : 'HEIC';
     optionsSummaryBadge.textContent = `${modelName} • ${style.name} • ${formatLabel}`;
   }
@@ -1039,7 +1039,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     const chosenFormat = preferHeic ? 'heic' : (selectFormat ? selectFormat.value : 'heic');
-    const styleObj = metadataEngine.styles[state.selectedStyle] || metadataEngine.styles['amber'];
+    const styleObj = metadataEngine.styles[state.selectedStyle] || metadataEngine.styles['standard'];
 
     if (chosenFormat === 'heic' && window.location.protocol.startsWith('http')) {
       try {
@@ -1066,9 +1066,9 @@ document.addEventListener('DOMContentLoaded', () => {
           model: profile.model,
           software: profile.software,
           base_name: `${baseName}-${modelTag}`,
-          style_key: state.selectedStyle || 'amber',
-          style_name: styleObj ? styleObj.name : 'Amber',
-          style_index: styleObj ? styleObj.id : 4,
+          style_key: state.selectedStyle || 'standard',
+          style_name: styleObj ? styleObj.name : 'Standard',
+          style_index: styleObj ? styleObj.id : 1,
           style_version: profile.makerNoteVersion || 27,
           tone: Number((state.toneBias / 100).toFixed(2)),
           color: Number((state.colorBias / 100).toFixed(2)),
@@ -1668,7 +1668,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Initialize Styles Grid, Summary Badges & Default Puck Position
   initStylesGrid();
-  updatePuckPositionFromValues(20, 40);
+  updatePuckPositionFromValues(0, 0);
   updateOptionsSummaryBadge();
   updateAdvancedSummaryBadge();
 });

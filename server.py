@@ -81,7 +81,7 @@ def resolve_style_info(style_input, custom_tone=None, custom_color=None, custom_
                 entry = v
                 break
     if not entry:
-        entry = STYLE_REGISTRY['amber']
+        entry = STYLE_REGISTRY['standard']
 
     style_id, def_tone, def_color, def_intensity, cast_name, display_name, legacy_preset = entry
 
@@ -100,7 +100,7 @@ def resolve_style_info(style_input, custom_tone=None, custom_color=None, custom_
     return (style_id, tone, color, intensity, cast_name, display_name, legacy_preset)
 
 
-def build_apple_makernote(style='amber', tone=None, color=None, intensity=None,
+def build_apple_makernote(style='standard', tone=None, color=None, intensity=None,
                            portrait=True, portrait_mode=1, version=27, style_version=3):
     """
     Build an authentic Apple MakerNote blob with big-endian TIFF encoding.
@@ -192,7 +192,7 @@ def build_apple_makernote(style='amber', tone=None, color=None, intensity=None,
     return header + ifd_entries + bytes(data_block)
 
 
-def generate_apple_aae(model="iPhone 18 Pro", software="27.1", style="amber", 
+def generate_apple_aae(model="iPhone 18 Pro", software="27.1", style="standard", 
                        tone=None, color=None, intensity=None,
                        unlock_portrait=True, portrait_mode=1, aperture=2.8,
                        width=4032, height=3024):
@@ -1015,7 +1015,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             try:
                 content_length = int(self.headers.get('Content-Length', 0))
                 payload = json.loads(self.rfile.read(content_length)) if content_length > 0 else {}
-                style_param = payload.get('style_key') or payload.get('style_name') or payload.get('style_id') or 'amber'
+                style_param = payload.get('style_key') or payload.get('style_name') or payload.get('style_id') or 'standard'
                 
                 aae_bytes = generate_apple_aae(
                     model           = payload.get('model', 'iPhone 18 Pro'),
@@ -1055,13 +1055,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 meta_header = self.headers.get('X-Photo-Meta', '')
                 meta = json.loads(meta_header) if meta_header else {}
                 defaults = {'make':'Apple','model':'iPhone 18 Pro','software':'27.2',
-                            'style_name':'Amber','style_key':'amber','style_index':4,'style_version':3,
-                            'tone':0.20,'color':0.20,'intensity':1.0,'portrait':True,'portrait_mode':1,
+                            'style_name':'Standard','style_key':'standard','style_index':1,'style_version':3,
+                            'tone':0.0,'color':0.0,'intensity':1.0,'portrait':True,'portrait_mode':1,
                             'aperture':2.8,'base_name':'Photo'}
                 defaults.update(meta); meta = defaults
                 base_name = meta.get('base_name', 'Photo')
 
-                style_param = meta.get('style_key') or meta.get('style_name') or meta.get('style_index') or 'amber'
+                style_param = meta.get('style_key') or meta.get('style_name') or meta.get('style_index') or 'standard'
                 style_id, tone, color, intensity, cast_name, display_name, legacy_preset = resolve_style_info(
                     style_param, meta.get('tone'), meta.get('color'), meta.get('intensity')
                 )
