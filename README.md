@@ -1,23 +1,27 @@
 <div align="center">
   <img src="assets/logo.png" alt="AuraLens Studio Logo" width="140" />
   <h1>AuraLens Studio</h1>
-  <p><strong>Native macOS Liquid Glass Studio for Photographic Styles, Portrait Depth &amp; Spatial Audio Mix</strong></p>
+  <p><strong>Native macOS Studio for Photographic Styles, Portrait Depth &amp; Spatial Audio Mix</strong></p>
 </div>
 
 An independent media interoperability studio designed to synthesize Apple-compatible camera metadata, ISO-BMFF HEIF auxiliary structures, and QuickTime Spatial Audio (`apac`) hierarchies so media captured across diverse cameras and workflows works seamlessly with **Photographic Styles**, **Portrait Depth Control**, and **Spatial Audio Mix** in Apple Photos (iOS 18+ / iOS 26+ / macOS).
 
+<div align="center">
+  <br />
+  <img src="assets/screenshot.png" alt="AuraLens Studio macOS Interface" width="900" />
+  <p><em>AuraLens Studio for macOS with a sample photo loaded — showing Clear Liquid Glass stage overlays, collapsed Photo Options (Standard default), and native Save &amp; AirDrop actions.</em></p>
+</div>
+
 ---
 
-## ✨ What's New in `v1.0.0`
+## ✨ What's New in `v1.1.0`
 
-### 1. Native macOS Desktop App & Liquid Glass Redesign
+### 1. Apple HIG Redesign & Native macOS Chrome
+- **Two-Layer Material Architecture**: Separates opaque semantic surfaces and calibrated darkroom framing from Clear Liquid Glass HUD overlays over media and Regular Liquid Glass dialogs/toasts.
+- **Adaptive Light & Dark Appearance**: Automatically follows macOS Light, Dark, and Auto appearance settings, plus live **Reduce Transparency** and **Increase Contrast** accessibility support.
+- **Unified Native Toolbar & Shortcuts**: Adds a native `NSToolbar` (`+` Open Media, `ⓘ` Metadata Inspector, `?` Transfer Guide) and standard macOS menu shortcuts (`⌘O` Open, `⌘E` Export, `⇧⌘A` AirDrop, `⌘I` Metadata Inspector).
+- **Streamlined Default Controls**: Launches with Photo/Video options and Portrait & Metadata disclosures collapsed by default (with **Standard** selected as the default style) so exporting and AirDrop stay front and center.
 - **Standalone macOS App & DMG Installer**: Compiled native AppKit + `WKWebView` bundle (`AuraLens Studio.app`) and compressed installer (`AuraLens-Studio.dmg`) wrapping a token-authenticated localhost processing engine with clean teardown on quit.
-- **Native Liquid Glass Interface**: Behind-window `NSVisualEffectView` translucency, transparent `WKWebView`, macOS 26+ `NSGlassEffectView` loading capsule, specular glass rims, and pill sliders/switches throughout.
-- **Streamlined Zero-Scroll Workspace**:
-  - Unified single-screen upload landing that dynamically reveals **Photo Styles** or **Video Audio Mix** controls based on the uploaded media type.
-  - Native `NSOpenPanel` / `NSSavePanel`, Dock file-drop support, and one-click native **AirDrop** (`NSSharingService`).
-  - Removed redundant top-right toolbar buttons, header subtitle, and `Mac Photos Bundle (.zip)` export.
-  - Fixed subsequent file uploads after clicking **Clear All**.
 
 ### 2. Rebuilt Native Spatial Audio Mix Engine (`spatial_muxer.swift` + `video_spatial_engine.py`)
 - Replaced the legacy `afconvert` / placeholder-metadata pipeline with native Apple `AVAssetWriter` encoding and QuickTime container atom patching:
@@ -103,7 +107,8 @@ Starts the local server on `http://localhost:8000` and opens your default browse
 ```
 AuraLens-Studio/
 ├── assets/
-│   └── logo.png               # 512×512 app icon / README logo
+│   ├── logo.png               # 512×512 app icon / README logo
+│   └── screenshot.png         # macOS app interface screenshot with sample photo
 ├── macos/
 │   ├── AppMain.swift          # Native AppKit + WKWebView wrapper, Liquid Glass & AirDrop bridge
 │   ├── GenerateIcon.swift     # Vector-antialiased macOS .iconset generator
